@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "word-studio": {
+      "command": "python",
+      "args": [
+        "-u",
+        "-X",
+        "utf8",
+        "${PLUGIN_ROOT}/server/word_studio_server.py",
+        "--data_dir=${PLUGIN_DATA}"
+      ]
+    }
+  }
+}

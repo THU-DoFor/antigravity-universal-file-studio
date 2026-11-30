@@ -1,0 +1,9 @@
+# Core lightweight support (Word, Excel, CSV, PPT, E-Books, Photos/TIFF/PSD, ZIP/TAR, Fonts)
+lxml>=5.0.0
+python-docx>=1.1.0
+openpyxl>=3.1.0
+xlrd>=2.0.1
+PyMuPDF>=1.24.0
+Pillow>=10.0.0
+pillow-heif>=0.16.0
+fonttools>=4.40.0

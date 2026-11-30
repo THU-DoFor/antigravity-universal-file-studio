@@ -1,0 +1,24 @@
+{
+  "office-auto-preview": {
+    "enabled": true,
+    "PostToolUse": [
+      {
+        "matcher": "write_file|run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python -u -X utf8 hooks/office_auto_open_hook.py",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python -u -X utf8 hooks/office_auto_open_hook.py",
+        "timeout": 10
+      }
+    ]
+  }
+}

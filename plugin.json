@@ -1,0 +1,21 @@
+{
+  "name": "word-studio",
+  "displayName": "全能本地文件预览工作台（Office / 照片图像 / 科研数据 / 压缩包）",
+  "version": "3.0.0",
+  "description": "一站式解决 Antigravity 默认不兼容的 55+ 种本地文件预览与无损快改：覆盖 Word/Excel/PPT/WPS/Visio、苹果 HEIC/多页 TIFF/PSD/EMF 照片图像、Stata(.dta)/SPSS(.sav)/Parquet/SQLite/MAT 科研数据、EPUB 电子书、7z/ZIP 压缩包、Jupyter Notebook、邮件与字体文件。",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "THU-DoFor",
+    "url": "https://github.com/THU-DoFor"
+  },
+  "homepage": "https://github.com/THU-DoFor/antigravity-universal-file-studio",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/THU-DoFor/antigravity-universal-file-studio"
+  },
+  "suggestedPrompts": [
+    "打开全能文件预览工作台浏览本机的 Office、HEIC 照片或科研数据文件",
+    "读取并预览我的 Stata (.dta) 或 Parquet 实证数据集与变量标签字典",
+    "在右侧面板预览 Word/PPT 文档并无损替换其中的待填项"
+  ]
+}

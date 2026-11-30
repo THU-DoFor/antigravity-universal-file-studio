@@ -1,0 +1,18 @@
+# Full format support (55+ formats: Office, HEIC/TIFF/PSD, Stata/SPSS/Parquet/MAT/HDF5, EPUB, 7z, Emails, Fonts)
+lxml>=5.0.0
+python-docx>=1.1.0
+openpyxl>=3.1.0
+xlrd>=2.0.1
+PyMuPDF>=1.24.0
+pypdf>=4.0.0
+Pillow>=10.0.0
+pillow-heif>=0.16.0
+pandas>=2.0.0
+numpy>=1.24.0
+pyarrow>=14.0.0
+pyreadstat>=1.2.0
+scipy>=1.10.0
+h5py>=3.9.0
+py7zr>=0.21.0
+extract-msg>=0.48.0
+fonttools>=4.40.0
