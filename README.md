@@ -8,7 +8,7 @@
 
 **专为 Google Antigravity 打造的本地 55+ 种非常规/办公/科研文件分屏预览与无损快改原生插件（MCP App + Lifecycle Hooks）**
 
-[![Version](https://img.shields.io/badge/version-v3.0.0-2563eb.svg)](https://github.com/THU-DoFor/antigravity-universal-file-studio/releases)
+[![Version](https://img.shields.io/badge/version-v3.0.1-2563eb.svg)](https://github.com/THU-DoFor/antigravity-universal-file-studio/releases)
 [![Protocol](https://img.shields.io/badge/MCP_Apps-SEP--1865-059669.svg)](https://github.com/modelcontextprotocol/ext-apps)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-475569.svg)](#30-秒极速安装)
 [![Python](https://img.shields.io/badge/python-3.10%2B-3776ab.svg)](#30-秒极速安装)

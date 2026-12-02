@@ -1,7 +1,7 @@
 {
   "name": "word-studio",
   "displayName": "全能本地文件预览工作台（Office / 照片图像 / 科研数据 / 压缩包）",
-  "version": "3.0.0",
+  "version": "3.0.1",
   "description": "一站式解决 Antigravity 默认不兼容的 55+ 种本地文件预览与无损快改：覆盖 Word/Excel/PPT/WPS/Visio、苹果 HEIC/多页 TIFF/PSD/EMF 照片图像、Stata(.dta)/SPSS(.sav)/Parquet/SQLite/MAT 科研数据、EPUB 电子书、7z/ZIP 压缩包、Jupyter Notebook、邮件与字体文件。",
   "logo": "assets/logo.svg",
   "author": {
