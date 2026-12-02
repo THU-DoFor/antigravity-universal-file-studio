@@ -49,6 +49,7 @@
     slides: [],
     activeSlideIndex: 0,
     slideHdCache: {},
+    pptEditPanelOpen: false,
 
     // Image state
     imageBase64: "",
@@ -320,8 +321,9 @@
         el("ws-canvas-host").style.zoom = "1";
         if (!preserveScroll) {
           state.activeSlideIndex = 0;
+          state.pptEditPanelOpen = false;
         }
-        renderPptWorkbench();
+        await selectPptSlide(state.activeSlideIndex);
       } else if (state.docKind === "image") {
         viewport.style.padding = "0";
         viewport.style.overflow = "hidden";
@@ -747,9 +749,10 @@
 
     const curIdx = Math.min(state.activeSlideIndex, slides.length - 1);
     const curSlide = slides[curIdx];
-    const hdPng = state.slideHdCache[curIdx];
-    const imgSrc = hdPng
-      ? `data:image/png;base64,${hdPng}`
+    const hdData = state.slideHdCache[curIdx];
+    const hdMime = hdData && hdData.startsWith("/9j/") ? "image/jpeg" : "image/png";
+    const imgSrc = hdData
+      ? `data:${hdMime};base64,${hdData}`
       : curSlide.thumbJpegBase64
       ? `data:image/jpeg;base64,${curSlide.thumbJpegBase64}`
       : "";
@@ -768,9 +771,8 @@
       )
       .join("");
 
-    let textBlocksHtml = "";
+    const rows = [];
     if (state.canEdit && curSlide.shapes && curSlide.shapes.length > 0) {
-      const rows = [];
       curSlide.shapes.forEach((sh) => {
         (sh.paragraphs || []).forEach((pa) => {
           rows.push(`
@@ -783,9 +785,21 @@
             </div>`);
         });
       });
+    }
+
+    const editToggleBtnHtml =
+      rows.length > 0
+        ? `<button class="ws-btn ${state.pptEditPanelOpen ? "active" : ""}" id="ws-ppt-toggle-edit">✏️ 快改本页文字 (${rows.length})</button>`
+        : "";
+
+    let textBlocksHtml = "";
+    if (state.pptEditPanelOpen && rows.length > 0) {
       textBlocksHtml = `
-        <div class="ws-ppt-inspector">
-          <div style="font-weight:700;font-size:12.5px;margin-bottom:8px">✏️ 本页文本框无损快改（点击任意条目直接修改并重新渲染幻灯片）</div>
+        <div class="ws-ppt-inspector" id="ws-ppt-inspector">
+          <div style="font-weight:700;font-size:12.5px;margin-bottom:8px;display:flex;justify-content:space-between;align-items:center">
+            <span>✏️ 本页文本框无损快改（点击任意条目修改并自动重绘幻灯片）</span>
+            <button class="ws-btn" id="ws-ppt-close-edit" style="padding:2px 7px;font-size:11px">收起 ▲</button>
+          </div>
           ${rows.join("")}
           ${
             curSlide.notes
@@ -803,11 +817,12 @@
     host.innerHTML = `
       <div class="ws-ppt-layout">
         <div class="ws-ppt-filmstrip" id="ws-ppt-filmstrip">${filmstripHtml}</div>
-        <div class="ws-ppt-main">
+        <div class="ws-ppt-main" id="ws-ppt-main">
           <div class="ws-ppt-nav">
             <button class="ws-btn" id="ws-ppt-prev" ${curIdx <= 0 ? "disabled" : ""}>◀ 上一页</button>
             <span style="font-weight:600;font-size:12.5px">第 ${curIdx + 1} / ${slides.length} 页 · ${escapeHtml(curSlide.title)}</span>
             <button class="ws-btn" id="ws-ppt-next" ${curIdx >= slides.length - 1 ? "disabled" : ""}>下一页 ▶</button>
+            ${editToggleBtnHtml}
           </div>
           <div class="ws-ppt-stage-card">
             ${imgSrc ? `<img class="ws-ppt-stage-img" src="${imgSrc}" alt="Slide ${curIdx + 1}" />` : ""}
@@ -816,6 +831,25 @@
         </div>
       </div>
     `;
+
+    const toggleEditBtn = el("ws-ppt-toggle-edit");
+    if (toggleEditBtn) {
+      toggleEditBtn.onclick = () => {
+        state.pptEditPanelOpen = !state.pptEditPanelOpen;
+        renderPptWorkbench();
+        if (state.pptEditPanelOpen) {
+          const insp = el("ws-ppt-inspector");
+          if (insp) insp.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        }
+      };
+    }
+    const closeEditBtn = el("ws-ppt-close-edit");
+    if (closeEditBtn) {
+      closeEditBtn.onclick = () => {
+        state.pptEditPanelOpen = false;
+        renderPptWorkbench();
+      };
+    }
 
     host.querySelectorAll("[data-slide-idx]").forEach((card) => {
       card.onclick = () => selectPptSlide(parseInt(card.dataset.slideIdx, 10));
@@ -1637,8 +1671,9 @@
       if (expBtn) expBtn.onclick = handlePickNativeExplorerFile;
       body.querySelectorAll("[data-open-file]").forEach((row) => {
         row.onclick = () => {
+          state.drawerOpen = false;
+          el("ws-drawer").classList.add("hidden");
           loadFullDocumentFromServer(row.dataset.openFile);
-          if (window.innerWidth < 760) openDrawer(state.drawerTab);
         };
       });
       body.querySelectorAll("[data-browse-dir]").forEach((row) => {
