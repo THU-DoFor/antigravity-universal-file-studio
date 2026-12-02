@@ -128,11 +128,12 @@ def ensure_rendered_slides_cache(file_path: Path, cache_root: Path) -> Path:
             jpg_bytes = pix_t.tobytes("jpeg", jpg_quality=76)
             thumbs_b64.append(base64.b64encode(jpg_bytes).decode("ascii"))
 
-            # Pre-render Slide 0 HD PNG immediately so first slide opens in 0ms
+            # Pre-render Slide 0 HD image immediately (compact PNG or Q92 JPEG < 600 KB)
             if i == 0:
                 scale_hd = 1600.0 / max(1.0, page.rect.width)
                 pix_hd = page.get_pixmap(matrix=fitz.Matrix(scale_hd, scale_hd), alpha=False)
-                (slot / "slide_0.png").write_bytes(pix_hd.tobytes("png"))
+                img_b, ext_hd = _encode_hd_pixmap_compact(pix_hd)
+                (slot / f"slide_0{ext_hd}").write_bytes(img_b)
 
     meta = {
         "slideCount": slide_count,
@@ -144,25 +145,58 @@ def ensure_rendered_slides_cache(file_path: Path, cache_root: Path) -> Path:
     return slot
 
 
+def _encode_hd_pixmap_compact(pix_hd: Any) -> Tuple[bytes, str]:
+    """Keep every HD slide payload < 650 KB so base64 never approaches 1 MiB RPC limits."""
+    png_bytes = pix_hd.tobytes("png")
+    if len(png_bytes) <= 650 * 1024:
+        return png_bytes, ".png"
+    jpg_bytes = pix_hd.tobytes("jpeg", jpg_quality=92)
+    return jpg_bytes, ".jpg"
+
+
 def read_hd_slide_png_base64(slot: Path, slide_index: int) -> str:
-    png_path = slot / f"slide_{slide_index}.png"
-    if not png_path.is_file():
-        import fitz
+    jpg_cand = slot / f"slide_{slide_index}.jpg"
+    if jpg_cand.is_file():
+        return base64.b64encode(jpg_cand.read_bytes()).decode("ascii")
 
+    png_cand = slot / f"slide_{slide_index}.png"
+    if png_cand.is_file():
+        raw = png_cand.read_bytes()
+        if len(raw) <= 600 * 1024:
+            return base64.b64encode(raw).decode("ascii")
+        # Auto-compact legacy oversized cached PNG (> 600 KB) to Q92 JPEG so RPC stays fast & < 1 MiB
+        from PIL import Image
+        import io as _io
+
+        with Image.open(_io.BytesIO(raw)) as im:
+            rgb = im.convert("RGB")
+            buf = _io.BytesIO()
+            rgb.save(buf, format="JPEG", quality=92)
+            jpg_bytes = buf.getvalue()
+        jpg_cand.write_bytes(jpg_bytes)
         try:
-            fitz.TOOLS.mupdf_display_errors(False)
-            fitz.TOOLS.mupdf_display_warnings(False)
-        except Exception:
+            png_cand.unlink()
+        except OSError:
             pass
+        return base64.b64encode(jpg_bytes).decode("ascii")
 
-        with fitz.open(str(slot / "deck.pdf")) as doc:
-            if not (0 <= slide_index < len(doc)):
-                raise ValueError(f"幻灯片页码超出范围：{slide_index}")
-            page = doc[slide_index]
-            scale_hd = 1600.0 / max(1.0, page.rect.width)
-            pix_hd = page.get_pixmap(matrix=fitz.Matrix(scale_hd, scale_hd), alpha=False)
-            png_path.write_bytes(pix_hd.tobytes("png"))
-    return base64.b64encode(png_path.read_bytes()).decode("ascii")
+    import fitz
+
+    try:
+        fitz.TOOLS.mupdf_display_errors(False)
+        fitz.TOOLS.mupdf_display_warnings(False)
+    except Exception:
+        pass
+
+    with fitz.open(str(slot / "deck.pdf")) as doc:
+        if not (0 <= slide_index < len(doc)):
+            raise ValueError(f"幻灯片页码超出范围：{slide_index}")
+        page = doc[slide_index]
+        scale_hd = 1600.0 / max(1.0, page.rect.width)
+        pix_hd = page.get_pixmap(matrix=fitz.Matrix(scale_hd, scale_hd), alpha=False)
+        img_bytes, ext = _encode_hd_pixmap_compact(pix_hd)
+        (slot / f"slide_{slide_index}{ext}").write_bytes(img_bytes)
+        return base64.b64encode(img_bytes).decode("ascii")
 
 
 def _ordered_slide_xml_names(zf: zipfile.ZipFile) -> List[str]:
@@ -294,17 +328,20 @@ def analyze_presentation(file_path: str, cache_root: Path) -> Dict[str, Any]:
     cjk_cnt = len(CJK_RE.findall(joined))
     first_hd = read_hd_slide_png_base64(slot, 0) if meta["slideCount"] > 0 else ""
 
-    # Merge thumbnails & titles
+    # Keep thumbnails capped to first 80 slides so bundle JSON never exceeds 1 MiB on 200-slide decks
     slides_list = []
     for idx in range(meta["slideCount"]):
         st_item = slides_struct[idx] if idx < len(slides_struct) else None
+        thumb_b64 = (
+            meta["thumbsJpegBase64"][idx]
+            if (idx < 80 and idx < len(meta["thumbsJpegBase64"]))
+            else ""
+        )
         slides_list.append(
             {
                 "slideIndex": idx,
                 "title": st_item["title"] if st_item else f"第 {idx + 1} 页",
-                "thumbJpegBase64": meta["thumbsJpegBase64"][idx]
-                if idx < len(meta["thumbsJpegBase64"])
-                else "",
+                "thumbJpegBase64": thumb_b64,
                 "shapes": st_item["shapes"] if st_item else [],
                 "notes": st_item["notes"] if st_item else "",
             }
@@ -336,7 +373,6 @@ def analyze_presentation(file_path: str, cache_root: Path) -> Dict[str, Any]:
         },
         "slides": slides_list,
         "initialSlideIndex": 0,
-        "initialSlidePngBase64": first_hd,
     }
 
 
