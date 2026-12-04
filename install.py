@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-One-Click Cross-Platform Installer for Antigravity Universal File Studio (v3.0.0)
+One-Click Cross-Platform Installer for Antigravity Universal File Studio
 
 Usage:
     python install.py              # Full install (recommended: installs dependencies + deploys plugin)
@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -53,7 +54,8 @@ def main() -> None:
     py_posix = py_exe.replace("\\", "/")
 
     print("=" * 68)
-    print("  Antigravity Universal File Studio v3.0.0 — One-Click Installer")
+    version = json.loads((repo_root / "plugin.json").read_text(encoding="utf-8"))["version"]
+    print(f"  Antigravity Universal File Studio v{version} — One-Click Installer")
     print("=" * 68)
     print(f"• Python Interpreter : {py_exe} (v{sys.version.split()[0]})")
 
@@ -106,23 +108,15 @@ def main() -> None:
         json.dumps(mcp_cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
 
-    hook_cmd = (
-        f'"{py_exe}" -u -X utf8 hooks\\office_auto_open_hook.py'
-        if os.name == "nt"
-        else f'"{py_posix}" -u -X utf8 hooks/office_auto_open_hook.py'
-    )
-    hooks_cfg = {
-        "office-auto-preview": {
-            "enabled": True,
-            "PostToolUse": [
-                {
-                    "matcher": "write_file|run_command",
-                    "hooks": [{"type": "command", "command": hook_cmd, "timeout": 10}],
-                }
-            ],
-            "Stop": [{"type": "command", "command": hook_cmd, "timeout": 10}],
-        }
-    }
+    hook_args = [py_exe, "-u", "-X", "utf8", str(target_dir / "hooks" / "office_auto_open_hook.py")]
+    hook_cmd = subprocess.list2cmdline(hook_args) if os.name == "nt" else shlex.join(hook_args)
+    hooks_cfg = json.loads((repo_root / "hooks.json").read_text(encoding="utf-8"))
+    for handlers in hooks_cfg["office-auto-preview"].values():
+        if isinstance(handlers, list):
+            for handler in handlers:
+                for command in handler.get("hooks", [handler]):
+                    if command.get("type") == "command":
+                        command["command"] = hook_cmd
     (target_dir / "hooks.json").write_text(
         json.dumps(hooks_cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )

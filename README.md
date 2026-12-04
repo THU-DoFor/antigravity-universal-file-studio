@@ -8,7 +8,7 @@
 
 **专为 Google Antigravity 打造的本地 55+ 种非常规/办公/科研文件分屏预览与无损快改原生插件（MCP App + Lifecycle Hooks）**
 
-[![Version](https://img.shields.io/badge/version-v3.0.1-2563eb.svg)](https://github.com/THU-DoFor/antigravity-universal-file-studio/releases)
+[![Version](https://img.shields.io/badge/version-v3.1.1-2563eb.svg)](https://github.com/THU-DoFor/antigravity-universal-file-studio/releases)
 [![Protocol](https://img.shields.io/badge/MCP_Apps-SEP--1865-059669.svg)](https://github.com/modelcontextprotocol/ext-apps)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-475569.svg)](#30-秒极速安装)
 [![Python](https://img.shields.io/badge/python-3.10%2B-3776ab.svg)](#30-秒极速安装)
@@ -37,12 +37,14 @@
    - **Excel (`.xlsx` / `.csv`)**：支持底部多工作表切换、合并单元格、顶部 **`fx` 公式栏**、鼠标拖选实时计算 **求和 / 均值 / 最大 / 最小**，双击单元格修改数值或 `=SUM(...)` 公式无损写回（保留原工作簿图表与格式）。
    - **PPT (`.pptx`)**：像素级高清幻灯片胶片预览 + 点击本页任意文本框无损改字并实时重绘幻灯片。
    - **20 步历史快照撤销 + 一键高保真导出 PDF**。
-3. **📂 一键调起系统原生资源管理器选文件（告别复制路径）**  
-   面板左上角内置 **「📂 本机选文件」** 按钮，直接唤起 Windows 资源管理器 / macOS Finder / Linux 文件选择窗口，双击即可秒开任意磁盘文件；点击 **`📁`** 一键在系统文件夹中高亮定位当前文件。
-4. **⚡ 对话生成文档「零点击自动弹出右侧分屏」**  
-   内置 `PostToolUse + Stop` 双层生命周期钩子（`hooks.json`）与全局协作规则（`rules/AGENTS.md`）。当 AI 在对话中新建或修改了 Word、Excel、PPT、Stata 数据或高清插图时，**右侧辅助面板会自动弹出并刷新该文件预览**，无需人工再去菜单寻找或复制路径。
+3. **🧲 全场景极速切档矩阵（突破宿主沙箱限制）**  
+   - **「💬 会话文件雷达」**：自动提取并归档近期各个历史与当前会话中生成或提及的本地文件，按项目与会话分组呈现，单击秒开；
+   - **「🧲 原生 Win32 悬浮拖拽窗」**：采用纯 Win32 `UpdateLayeredWindow` 3× 超采样抗锯齿分层窗口与 COM `IDropTarget` 协议，支持直接从左侧 `对话区（Chat Canvas）` 拖动蓝色文件胶囊松手即预览（全面兼容 `text/x-moz-url`、`UniformResourceLocatorW`、`HTML Format`、`CF_HDROP` 与虚拟文件流）；
+   - **「同目录快切栏」+「📋 剪贴板智能胶囊」+「📂 原生资源管理器选文件」**：打开任一论文手稿自动列出同目录补充材料、`Highlights`、`Cover_Letter` 及 `.pdf` 一键互切；复制文件或路径后顶栏自动浮现绿色快捷胶囊。
+4. **⚡ 四段式生命周期钩子联动（零点击自动弹出 + 输入框前置秒切）**  
+   内置 `SessionStart + PreInvocation + PostToolUse + Stop` 四段钩子（`hooks.json`）。AI 生成或修改文档后右侧自动弹出预览；将对话文件拖入左下角输入框发送 `预览 @文件名` 时，前置钩子在模型推理前第一时间完成跨进程无锁秒切。
 5. **🔒 纯本地单文件沙箱，100% 数据隐私安全**  
-   前端渲染引擎（`docx-preview` + `JSZip` + `@modelcontextprotocol/ext-apps`）已预打包为单一离线 HTML 资源（`ui/app.html`，约 815 KB），无需构建前端、无需联网，所有学术手稿与实验数据均不离开本机。
+   前端渲染引擎（`docx-preview` + `JSZip` + `@modelcontextprotocol/ext-apps`）已预打包为单一离线 HTML 资源（`ui/app.html`，约 845 KB），无需构建前端、无需联网，所有学术手稿与实验数据均不离开本机。
 
 ---
 
@@ -53,8 +55,8 @@
 | **1. Office / WPS / Visio 办公套件** | Word：`.docx` `.doc` `.wps` `.rtf` `.odt`<br>Excel：`.xlsx` `.xlsm` `.xls` `.et` `.ods` `.csv` `.tsv`<br>PPT 与绘图：`.pptx` `.ppt` `.dps` `.odp` `.vsdx` `.vsd` | • Word 1:1 仿真 A4 分页、白纸/暖纸/夜读底色、章节大纲与全文检索、待填项批量替换、双轨字数统计；<br>• Excel 多 Sheet 切换、冻结行列头、`fx` 公式栏、行筛选、框选自动统计；<br>• PPT / Visio 像素级高清渲染、胶片缩略图栏、`← / →` 翻页、演讲者备注；<br>• `.docx` / `.xlsx` / `.csv` / `.pptx` 原位无损写回 + 20 步撤销 + 一键导出 PDF。 |
 | **2. 手机照片、科研大图与设计稿** | `.heic` `.heif` `.avif` `.tif` `.tiff` `.psd` `.emf` `.wmf` `.eps` `.bmp` `.ico` `.tga` `.dds` `.webp` `.svg` `.png` `.jpg` `.gif` | • 鼠标滚轮无级缩放、`↻ 旋转 90°`、透明棋盘格 / 暗房黑底 / 纯白底切换；<br>• 多页科研 `.tiff`（含 16-bit 科学图像自动归一化）与动图支持 **`◀ 第 1/N 帧 ▶`** 逐页翻看；<br>• 自动提取 **EXIF 相机型号、镜头、光圈、快门、ISO、DPI**；<br>• 顶栏一键转换另存为 **`PNG` / `JPG` / `WebP` / `PDF`**。 |
 | **3. 经管实证与理工科实验数据** | `.dta`（Stata） `.sav` `.zsav`（SPSS） `.sas7bdat` `.xpt`（SAS） `.parquet` `.feather` `.arrow` `.sqlite` `.sqlite3` `.db` `.mat`（MATLAB） `.npy` `.npz` `.h5` `.hdf5` | • 直接在交互式电子表格中高速预览、筛选与框选统计；<br>• Stata `.dta` 与 SPSS `.sav` 自动提取**中文变量标签（Variable Labels）**并生成独立 **「变量字典」** 标签页；<br>• SQLite 数据库、MATLAB `.mat` 与 HDF5 自动将多张表/矩阵映射为底部 Sheet 标签；<br>• 支持 **「📥 一键导出为 .xlsx 表格」**。 |
-| **4. 电子书与固定版式文档** | `.epub` `.mobi` `.fb2` `.xps` `.oxps` `.cbz` | • 基于 PyMuPDF 自适应流式排版分页、左侧目录缩略图、键盘翻页与一键导出 `.pdf`。 |
-| **5. 压缩包、代码本、邮件与字体** | 压缩包：`.7z` `.zip` `.tar` `.tar.gz` `.tgz` `.bz2` `.xz`<br>笔记本：`.ipynb`（Jupyter）<br>邮件日程：`.msg` `.eml` `.ics` `.vcf`<br>字体：`.ttf` `.otf` `.woff` `.woff2` | • **压缩包免解压透视**：搜索包内文件并支持一键安全解压到同名目录（内置防路径穿越保护）；<br>• **Jupyter `.ipynb` 免起服务直读**：完整展示代码、文本输出与内嵌 Matplotlib 图表；<br>• **字体瀑布流试打**：实时加载字体文件并支持自定义输入任意中英文预览 14px–44px 字重效果。 |
+| **4. PDF、电子书与固定版式文档** | `.pdf` `.epub` `.mobi` `.fb2` `.xps` `.oxps` `.cbz` | • 基于 PyMuPDF 高清分页渲染、左侧胶片目录缩略图、键盘 `← / →` 极速翻页。 |
+| **5. 压缩包、代码本、邮件、字体与文本** | 压缩包：`.7z` `.zip` `.tar` `.tar.gz` `.tgz` `.bz2` `.xz`<br>笔记本与代码文本：`.ipynb` `.md` `.tex` `.bib` `.json` `.py` `.txt`<br>邮件日程：`.msg` `.eml` `.ics` `.vcf`<br>字体：`.ttf` `.otf` `.woff` `.woff2` | • **压缩包免解压透视**：搜索包内文件并支持一键安全解压到同名目录（内置防路径穿越保护）；<br>• **Jupyter `.ipynb` 免起服务直读**：完整展示代码、文本输出与内嵌 Matplotlib 图表；<br>• **字体瀑布流试打**：实时加载字体文件并支持自定义输入任意中英文预览 14px–44px 字重效果。 |
 
 ---
 
@@ -82,7 +84,7 @@ python install.py
 
 ### 方式二：从 GitHub Releases 下载免构建包
 
-1. 前往 [Releases 页面](https://github.com/THU-DoFor/antigravity-universal-file-studio/releases) 下载最新 `antigravity-universal-file-studio-v3.0.0.zip`；
+1. 前往 [Releases 页面](https://github.com/THU-DoFor/antigravity-universal-file-studio/releases) 下载最新源码包（如 `v3.1.1`）；
 2. 解压后运行 `python install.py`（或直接将文件夹放入 `~/.gemini/config/plugins/word-studio/` 并执行 `pip install -r requirements.txt`）。
 
 ---

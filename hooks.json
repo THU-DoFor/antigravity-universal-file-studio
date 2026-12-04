@@ -1,6 +1,20 @@
 {
   "office-auto-preview": {
     "enabled": true,
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "python -u -X utf8 hooks/office_auto_open_hook.py",
+        "timeout": 8
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python -u -X utf8 hooks/office_auto_open_hook.py",
+        "timeout": 8
+      }
+    ],
     "PostToolUse": [
       {
         "matcher": "write_file|run_command",
