@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from lxml import etree
+from studio_state import file_lock
 
 P_NS = "http://schemas.openxmlformats.org/presentationml/2006/main"
 A_NS = "http://schemas.openxmlformats.org/drawingml/2006/main"
@@ -57,20 +58,47 @@ def find_soffice_cli() -> Optional[str]:
     return next((c for c in candidates if c and Path(c).is_file()), None)
 
 
-def ensure_rendered_slides_cache(file_path: Path, cache_root: Path) -> Path:
+def _write_cache_bytes(path: Path, content: bytes) -> None:
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+        temp = Path(stream.name)
+    try:
+        temp.write_bytes(content)
+        os.replace(temp, path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def ensure_slide_cache(
+    file_path: Path, cache_root: Path, namespace: str, render: Callable[[Path, Path], dict]
+) -> Path:
     st = file_path.stat()
-    key_raw = f"{file_path.resolve()}|{st.st_mtime_ns}|{st.st_size}"
+    key_raw = f"{namespace}{file_path.resolve()}|{st.st_mtime_ns}|{st.st_size}"
     digest = hashlib.sha1(key_raw.encode("utf-8")).hexdigest()[:16]
     slot = cache_root / digest
     meta_file = slot / "meta.json"
-    if meta_file.is_file():
-        return slot
+    with file_lock(slot / ".render.lock", timeout=180):
+        if (slot / "deck.pdf").is_file() and meta_file.is_file():
+            try:
+                meta = json.loads(meta_file.read_bytes())
+                if isinstance(meta, dict) and isinstance(meta.get("slideCount"), int) and isinstance(meta.get("thumbsJpegBase64"), list):
+                    return slot
+            except ValueError:
+                pass  # Rebuild partially written metadata left by older versions.
+        meta = render(file_path, slot)
+        # Metadata is the publication point after the PDF and images are complete.
+        _write_cache_bytes(meta_file, json.dumps(meta, ensure_ascii=False).encode("utf-8"))
+    return slot
 
+
+def ensure_rendered_slides_cache(file_path: Path, cache_root: Path) -> Path:
+    return ensure_slide_cache(file_path, cache_root, "", _render_presentation)
+
+
+def _render_presentation(file_path: Path, slot: Path) -> dict:
     soffice = find_soffice_cli()
     if not soffice:
         raise RuntimeError("未检测到本机 LibreOffice，无法渲染幻灯片高清预览。")
 
-    slot.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="os_ppt_") as tmp_dir:
         tmp_p = Path(tmp_dir)
         profile_uri = (tmp_p / "lo_profile").resolve().as_uri()
@@ -135,14 +163,12 @@ def ensure_rendered_slides_cache(file_path: Path, cache_root: Path) -> Path:
                 img_b, ext_hd = _encode_hd_pixmap_compact(pix_hd)
                 (slot / f"slide_0{ext_hd}").write_bytes(img_b)
 
-    meta = {
+    return {
         "slideCount": slide_count,
         "widthPt": w_pt,
         "heightPt": h_pt,
         "thumbsJpegBase64": thumbs_b64,
     }
-    meta_file.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
-    return slot
 
 
 def _encode_hd_pixmap_compact(pix_hd: Any) -> Tuple[bytes, str]:
@@ -155,6 +181,13 @@ def _encode_hd_pixmap_compact(pix_hd: Any) -> Tuple[bytes, str]:
 
 
 def read_hd_slide_png_base64(slot: Path, slide_index: int) -> str:
+    # Multiple panes can request the same lazy image simultaneously. Serialize
+    # that page only, and publish a whole image even if its writer is terminated.
+    with file_lock(slot / f".slide_{slide_index}.lock", timeout=45):
+        return _read_or_render_slide(slot, slide_index)
+
+
+def _read_or_render_slide(slot: Path, slide_index: int) -> str:
     jpg_cand = slot / f"slide_{slide_index}.jpg"
     if jpg_cand.is_file():
         return base64.b64encode(jpg_cand.read_bytes()).decode("ascii")
@@ -173,7 +206,7 @@ def read_hd_slide_png_base64(slot: Path, slide_index: int) -> str:
             buf = _io.BytesIO()
             rgb.save(buf, format="JPEG", quality=92)
             jpg_bytes = buf.getvalue()
-        jpg_cand.write_bytes(jpg_bytes)
+        _write_cache_bytes(jpg_cand, jpg_bytes)
         try:
             png_cand.unlink()
         except OSError:
@@ -195,7 +228,7 @@ def read_hd_slide_png_base64(slot: Path, slide_index: int) -> str:
         scale_hd = 1600.0 / max(1.0, page.rect.width)
         pix_hd = page.get_pixmap(matrix=fitz.Matrix(scale_hd, scale_hd), alpha=False)
         img_bytes, ext = _encode_hd_pixmap_compact(pix_hd)
-        (slot / f"slide_{slide_index}{ext}").write_bytes(img_bytes)
+        _write_cache_bytes(slot / f"slide_{slide_index}{ext}", img_bytes)
         return base64.b64encode(img_bytes).decode("ascii")
 
 

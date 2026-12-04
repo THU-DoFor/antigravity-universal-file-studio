@@ -45,7 +45,15 @@ SERVER_DIR = Path(__file__).resolve().parent
 if str(SERVER_DIR) not in sys.path:
     sys.path.insert(0, str(SERVER_DIR))
 
+from conversation_radar import scan_conversation_radar
+from drop_resolver import (
+    peek_clipboard_file_fast,
+    read_os_clipboard_payload,
+    resolve_dropped_item,
+    stage_dropped_blob_chunk,
+)
 from excel_engine import analyze_excel_or_csv, edit_spreadsheet_cells
+from floating_drop_capsule import get_capsule_running_info, launch_or_toggle_capsule
 from ppt_engine import (
     analyze_presentation,
     edit_pptx_nodes,
@@ -61,6 +69,7 @@ from universal_engine import (
     FONT_EXTS,
     IMAGE_EXTS,
     NOTEBOOK_EXTS,
+    TEXT_CODE_EXTS,
     VISIO_EXTS,
     WPS_EXCEL_EXTS,
     WPS_PPT_EXTS,
@@ -74,6 +83,7 @@ from universal_engine import (
     export_scientific_data_to_xlsx,
     extract_archive_beside,
 )
+from studio_state import default_data_dir, external_sequence, read_state, record_file_open, state_transaction
 from win_file_dialog import pick_office_file_native, reveal_in_windows_explorer
 
 if hasattr(sys.stdin, "reconfigure"):
@@ -83,18 +93,19 @@ if hasattr(sys.stdout, "reconfigure"):
 if hasattr(sys.stderr, "reconfigure"):
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
-APP_URI = "ui://word-studio/app.html"
+APP_URI = "ui://word-studio/app-v311.html"
 RESOURCE_MIME_TYPE = "text/html;profile=mcp-app"
-CHUNK_RAW_BYTES = 600 * 1024
+CHUNK_RAW_BYTES = 900 * 1024
 MAX_UNDO_PER_FILE = 20
 
 WORD_EXTS = {".docx", ".doc", ".rtf", ".odt"} | WPS_WORD_EXTS
 EXCEL_EXTS = {".xlsx", ".xlsm", ".xls", ".csv", ".tsv"} | WPS_EXCEL_EXTS | DATA_GRID_EXTS
 PPT_EXTS = {".pptx", ".ppt", ".odp"} | WPS_PPT_EXTS | EBOOK_FITZ_EXTS | VISIO_EXTS
-INSPECTOR_EXTS = ARCHIVE_EXTS | NOTEBOOK_EXTS | EMAIL_EXTS | FONT_EXTS
+INSPECTOR_EXTS = ARCHIVE_EXTS | NOTEBOOK_EXTS | EMAIL_EXTS | FONT_EXTS | TEXT_CODE_EXTS
 OFFICE_EXTS = WORD_EXTS | EXCEL_EXTS | PPT_EXTS | IMAGE_EXTS | INSPECTOR_EXTS
-# Workspace auto-scan focuses on non-trivial Office/Data/Image/Archive formats (skipping raw .png/.jpg clutter unless opened)
-DISCOVER_SKIP_COMMON_IMG = {".png", ".jpg", ".jpeg", ".gif", ".svg"}
+# Workspace auto-scan focuses on non-trivial Office/Data/Image/Archive formats (skipping raw .png/.jpg & source code clutter unless opened)
+DISCOVER_SKIP_COMMON_IMG = {".png", ".jpg", ".jpeg", ".gif", ".svg"} | TEXT_CODE_EXTS
+PRIMARY_DOC_EXTS = WORD_EXTS | {".pdf", ".pptx", ".ppt", ".odp", ".dps", ".vsdx", ".vsd", ".xlsx", ".xlsm", ".xls", ".et", ".ods", ".csv", ".dta", ".sav", ".epub"}
 
 W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 MC_NS = "http://schemas.openxmlformats.org/markup-compatibility/2006"
@@ -127,6 +138,13 @@ def log_err(msg: str) -> None:
     ts = dt.datetime.now().strftime("%H:%M:%S")
     sys.stderr.write(f"[office-studio {ts}] {msg}\n")
     sys.stderr.flush()
+
+
+def existing_file(path: Any) -> Optional[str]:
+    try:
+        return path if isinstance(path, str) and path and Path(path).is_file() else None
+    except (OSError, ValueError):
+        return None
 
 
 def atomic_replace_file(src_tmp: Path, target: Path, keep_source: bool = False) -> None:
@@ -163,81 +181,62 @@ class StateManager:
         self.ppt_cache_dir.mkdir(parents=True, exist_ok=True)
         self.legacy_cache_dir = self.data_dir / "legacy_conv_cache"
         self.legacy_cache_dir.mkdir(parents=True, exist_ok=True)
-        self.state_file = self.data_dir / "state.json"
+        self.dropped_dir = self.data_dir / "dropped_files"
+        self.dropped_dir.mkdir(parents=True, exist_ok=True)
         self.preview_cache: Dict[Tuple[str, int, int], bytes] = {}
-        self._state = self._load()
-
-    def _load(self) -> Dict[str, Any]:
-        if self.state_file.exists():
-            try:
-                return json.loads(self.state_file.read_text(encoding="utf-8"))
-            except Exception as exc:
-                log_err(f"Failed loading state.json: {exc}")
-        return {"activeFile": None, "recentFiles": [], "undoHistory": {}}
+        self.reload_from_disk()
 
     def reload_from_disk(self) -> None:
-        """Pick up activeFile updates written by lifecycle hooks."""
-        if self.state_file.exists():
-            try:
-                disk_state = json.loads(self.state_file.read_text(encoding="utf-8"))
-                if disk_state.get("activeFile"):
-                    self._state["activeFile"] = disk_state["activeFile"]
-                if disk_state.get("recentFiles"):
-                    self._state["recentFiles"] = disk_state["recentFiles"]
-            except Exception:
-                pass
-
-    def _save(self) -> None:
-        try:
-            tmp = self.state_file.with_suffix(".tmp")
-            tmp.write_text(
-                json.dumps(self._state, ensure_ascii=False, indent=2),
-                encoding="utf-8",
-            )
-            tmp.replace(self.state_file)
-        except Exception as exc:
-            log_err(f"Failed saving state.json: {exc}")
+        self._state = read_state(self.data_dir)
 
     @staticmethod
     def norm_path(p: str | Path) -> str:
         return str(Path(p).expanduser().resolve())
 
-    def record_open(self, file_path: str) -> str:
-        norm = self.norm_path(file_path)
-        self._state["activeFile"] = norm
-        recents: List[Dict[str, Any]] = self._state.get("recentFiles", [])
-        recents = [r for r in recents if r.get("path") != norm]
-        recents.insert(
-            0,
-            {
-                "path": norm,
-                "name": Path(norm).name,
-                "docKind": classify_office_ext(norm),
-                "openedAt": dt.datetime.now().isoformat(timespec="seconds"),
-            },
+    def record_open(self, file_path: str, is_external: bool = False) -> str:
+        self._state = record_file_open(
+            self.data_dir, file_path, is_external=is_external, doc_kind=classify_office_ext(file_path)
         )
-        self._state["recentFiles"] = recents[:20]
-        self._save()
-        return norm
+        return self._state["activeFile"]
+
+    def get_external_sync_info(self) -> Dict[str, Any]:
+        self.reload_from_disk()
+        snapshot = self._state
+        active = existing_file(snapshot.get("activeFile"))
+        seq = external_sequence(snapshot)
+        return {
+            "activeFile": active,
+            "externalOpenFile": existing_file(snapshot.get("externalOpenFile")),
+            "externalSeq": seq,
+            "externalTriggerSeq": seq,
+            "clipboardFile": peek_clipboard_file_fast(
+                active_file=active, recent_files=snapshot.get("recentFiles") or [],
+                known_workspaces=snapshot.get("knownWorkspaces") or [],
+            ),
+            "capsule": get_capsule_running_info(self.data_dir),
+        }
 
     def get_active_file(self) -> Optional[str]:
         self.reload_from_disk()
-        af = self._state.get("activeFile")
-        if af and Path(af).is_file():
+        af = existing_file(self._state.get("activeFile"))
+        if af:
             return af
         for r in self._state.get("recentFiles", []):
-            rp = r.get("path")
-            if rp and Path(rp).is_file():
+            rp = existing_file(r.get("path")) if isinstance(r, dict) else None
+            if rp:
                 return rp
         return None
 
     def get_recent_files(self) -> List[Dict[str, Any]]:
         out = []
         for r in self._state.get("recentFiles", []):
-            rp = r.get("path")
-            if rp and Path(rp).is_file():
+            rp = existing_file(r.get("path")) if isinstance(r, dict) else None
+            if rp:
                 p_obj = Path(rp)
-                st = p_obj.stat()
+                try:
+                    st = p_obj.stat()
+                except OSError:
+                    continue
                 out.append(
                     {
                         "path": rp,
@@ -264,26 +263,26 @@ class StateManager:
         backup_path = self.backups_dir / f"{file_hash}_{stamp}{ext}"
         shutil.copy2(src, backup_path)
 
-        undo_map: Dict[str, List[Dict[str, Any]]] = self._state.setdefault(
-            "undoHistory", {}
-        )
-        stack = undo_map.setdefault(norm, [])
-        stack.append(
-            {
-                "backupPath": str(backup_path),
-                "summary": summary,
-                "createdAt": dt.datetime.now().strftime("%H:%M:%S"),
-            }
-        )
-        while len(stack) > MAX_UNDO_PER_FILE:
-            oldest = stack.pop(0)
-            old_p = Path(oldest.get("backupPath", ""))
-            if old_p.is_file():
-                try:
-                    old_p.unlink()
-                except OSError:
-                    pass
-        self._save()
+        expired = []
+        try:
+            with state_transaction(self.data_dir) as state:
+                stack = state.setdefault("undoHistory", {}).setdefault(norm, [])
+                stack.append({
+                    "backupPath": str(backup_path),
+                    "summary": summary,
+                    "createdAt": dt.datetime.now().strftime("%H:%M:%S"),
+                })
+                expired = stack[:-MAX_UNDO_PER_FILE]
+                del stack[:-MAX_UNDO_PER_FILE]
+            self._state = state
+        except Exception:
+            backup_path.unlink(missing_ok=True)
+            raise
+        for item in expired:
+            try:
+                Path(item["backupPath"]).unlink(missing_ok=True)
+            except OSError:
+                pass
 
     def get_undo_info(self, file_path: Optional[str]) -> Dict[str, Any]:
         if not file_path:
@@ -302,21 +301,28 @@ class StateManager:
 
     def pop_and_restore_undo(self, file_path: str) -> Tuple[bool, str]:
         norm = self.norm_path(file_path)
-        undo_map = self._state.setdefault("undoHistory", {})
-        stack = [
-            item
-            for item in undo_map.get(norm, [])
-            if Path(item.get("backupPath", "")).is_file()
-        ]
-        if not stack:
-            return False, "当前文档没有可撤销的修改记录。"
-        last = stack.pop()
-        undo_map[norm] = stack
-        backup_p = Path(last["backupPath"])
-        target_p = Path(norm)
-        atomic_replace_file(backup_p, target_p, keep_source=False)
+        with state_transaction(self.data_dir) as state:
+            undo_map = state.setdefault("undoHistory", {})
+            stack = [item for item in undo_map.get(norm, []) if Path(item["backupPath"]).is_file()]
+            if not stack:
+                return False, "当前文档没有可撤销的修改记录。"
+            last = stack.pop()
+            backup = Path(last["backupPath"])
+            # Keep the saved snapshot until both restoration and state commit succeed.
+            with tempfile.NamedTemporaryFile(dir=Path(norm).parent, delete=False) as out:
+                temp = Path(out.name)
+            try:
+                shutil.copy2(backup, temp)
+                atomic_replace_file(temp, Path(norm))
+            finally:
+                temp.unlink(missing_ok=True)
+            undo_map[norm] = stack
+        self._state = state
         self.invalidate_cache(norm)
-        self._save()
+        try:
+            backup.unlink(missing_ok=True)
+        except OSError:
+            pass
         return True, last.get("summary", "上次修改")
 
     def invalidate_cache(self, file_path: str) -> None:
@@ -397,7 +403,11 @@ def discover_office_files(
             except OSError:
                 continue
 
-    sorted_items = sorted(found.values(), key=lambda x: x[0], reverse=True)[:limit]
+    primary_items = [x for x in found.values() if x[2].suffix.lower() in PRIMARY_DOC_EXTS]
+    other_items = [x for x in found.values() if x[2].suffix.lower() not in PRIMARY_DOC_EXTS]
+    primary_items.sort(key=lambda x: x[0], reverse=True)
+    other_items.sort(key=lambda x: x[0], reverse=True)
+    sorted_items = (primary_items[:28] + other_items[:12])[:limit]
     return [
         {
             "path": str(p),
@@ -1324,12 +1334,26 @@ def export_office_to_pdf(
     dst.parent.mkdir(parents=True, exist_ok=True)
     t0 = time.perf_counter()
     ext = src.suffix.lower()
+    if dst.suffix.lower() != ".pdf":
+        raise ValueError("导出路径需要使用 .pdf 扩展名。")
+    if ext == ".pdf":
+        if dst != src:
+            with tempfile.NamedTemporaryFile(dir=dst.parent, delete=False) as f:
+                temp_pdf = Path(f.name)
+            try:
+                shutil.copy2(src, temp_pdf)
+                atomic_replace_file(temp_pdf, dst)
+            finally:
+                temp_pdf.unlink(missing_ok=True)
+        return {
+            "ok": True, "pdfPath": str(dst), "pdfName": dst.name,
+            "sizeBytes": dst.stat().st_size, "pageCount": get_pdf_page_count(dst),
+            "engine": "原始 PDF", "elapsedSec": round(time.perf_counter() - t0, 2),
+        }
 
     # Fast path 1: Images (.heic/.tiff/.psd/.bmp/.png/.jpg/...) -> PDF
     if ext in IMAGE_EXTS:
-        conv = convert_image_format(str(src), "pdf")
-        if Path(conv["outputPath"]).resolve() != dst:
-            shutil.move(conv["outputPath"], dst)
+        convert_image_format(str(src), "pdf", output_path=dst)
         return {
             "ok": True,
             "pdfPath": str(dst),
@@ -1819,6 +1843,82 @@ def build_tools_manifest() -> List[Dict[str, Any]]:
             },
             "_meta": APP_ONLY_META,
         },
+        {
+            "name": "app_resolve_drop",
+            "title": "Resolve dragged/pasted Chat Canvas file:// link, filename, or Explorer path",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "mimeData": {"type": "object"},
+                    "fileName": {"type": "string"},
+                    "filePath": {"type": "string"},
+                    "fileSize": {"type": "integer"},
+                },
+            },
+            "_meta": APP_ONLY_META,
+        },
+        {
+            "name": "app_upload_dropped_chunk",
+            "title": "Upload raw chunk for external dropped OS file",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "upload_id": {"type": "string"},
+                    "file_name": {"type": "string"},
+                    "chunk_index": {"type": "integer"},
+                    "total_chunks": {"type": "integer"},
+                    "chunk_base64": {"type": "string"},
+                },
+                "required": ["upload_id", "file_name", "chunk_index", "total_chunks", "chunk_base64"],
+            },
+            "_meta": APP_ONLY_META,
+        },
+        {
+            "name": "app_check_external_open",
+            "title": "Poll whether an AI conversation triggered open_word_studio on a new file",
+            "inputSchema": {"type": "object", "properties": {}},
+            "_meta": APP_ONLY_META,
+        },
+        {
+            "name": "app_open_clipboard",
+            "title": "Read copied Chat Canvas link / file / path from OS clipboard and resolve it",
+            "inputSchema": {"type": "object", "properties": {}},
+            "_meta": APP_ONLY_META,
+        },
+        {
+            "name": "app_log_ui_event",
+            "title": "Diagnostic log for UI drag/drop/paste events",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "event": {"type": "string"},
+                    "detail": {"type": "string"},
+                },
+            },
+            "_meta": APP_ONLY_META,
+        },
+        {
+            "name": "app_get_conversation_radar",
+            "title": "Scan recent interactive conversations and list their referenced local files",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "max_conversations": {"type": "integer", "default": 12},
+                },
+            },
+            "_meta": APP_ONLY_META,
+        },
+        {
+            "name": "app_toggle_drop_capsule",
+            "title": "Toggle or inspect the native Windows OLE Floating Drop Capsule",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "enable": {"type": "boolean"},
+                },
+            },
+            "_meta": APP_ONLY_META,
+        },
     ]
 
 
@@ -1907,27 +2007,75 @@ class OfficeStudioMcpServer:
         focus_query: Optional[str] = None,
         sheet_name: Optional[str] = None,
         include_full_bundle: bool = False,
+        is_external: bool = False,
     ) -> Dict[str, Any]:
-        recents = self.state.get_recent_files()
-        hint_dirs = [workspace_dir] if workspace_dir else []
-        hint_dirs.extend(r["parentDir"] for r in recents[:5])
-        ws_files = discover_office_files(extra_dirs=hint_dirs)
-
+        self.state.reload_from_disk()
+        snapshot = self.state._state
         chosen = file_path
         if chosen:
             chosen = self.state.norm_path(chosen)
             if not Path(chosen).is_file():
                 raise FileNotFoundError(f"未找到指定的办公文档：{chosen}")
-            self.state.record_open(chosen)
-        else:
+            self.state.record_open(chosen, is_external=is_external)
+            if is_external:
+                snapshot = self.state._state
+        # Bind the handshake to this request before discovery or conversion.
+        # A drop during that work must have a strictly later sequence.
+        seq = external_sequence(snapshot)
+        external_target = snapshot.get("externalOpenFile")
+        recents = self.state.get_recent_files()
+        known_ws: List[str] = self.state._state.get("knownWorkspaces") or []
+        hint_dirs = [workspace_dir] if workspace_dir else []
+        hint_dirs.extend(known_ws[:6])
+        if file_path and Path(file_path).expanduser().parent.is_dir():
+            fp_parent = Path(file_path).expanduser().resolve().parent
+            hint_dirs.insert(0, str(fp_parent))
+            if fp_parent.parent != fp_parent:
+                hint_dirs.append(str(fp_parent.parent))
+        hint_dirs.extend(r["parentDir"] for r in recents[:6])
+        ws_files = discover_office_files(extra_dirs=hint_dirs)
+
+        if not chosen:
             chosen = self.state.get_active_file()
             if not chosen and ws_files:
                 chosen = ws_files[0]["path"]
-                self.state.record_open(chosen)
+                self.state.record_open(chosen, is_external=False)
+
+        # Collect same-directory sibling files for 1-click horizontal switching bar!
+        siblings: List[Dict[str, Any]] = []
+        if chosen and Path(chosen).is_file():
+            cp = Path(chosen)
+            try:
+                sib_raw = []
+                with os.scandir(cp.parent) as it:
+                    for entry in it:
+                        if entry.name.startswith("~$") or entry.name.startswith(".") or not entry.is_file():
+                            continue
+                        ext = Path(entry.name).suffix.lower()
+                        if (ext in OFFICE_EXTS and ext not in DISCOVER_SKIP_COMMON_IMG) or ext in {".md", ".tex"}:
+                            st = entry.stat()
+                            is_pri = 0 if ext in PRIMARY_DOC_EXTS else 1
+                            sib_raw.append((is_pri, -st.st_mtime, Path(entry.path).resolve()))
+                sib_raw.sort(key=lambda x: (x[0], x[1]))
+                for _, _, sp in sib_raw[:18]:
+                    siblings.append(
+                        {
+                            "path": str(sp),
+                            "name": sp.name,
+                            "docKind": classify_office_ext(sp),
+                        }
+                    )
+            except OSError:
+                pass
 
         payload: Dict[str, Any] = {
             "hasDocument": bool(chosen and Path(chosen).is_file()),
             "focusQuery": focus_query or "",
+            "externalSeq": seq,
+            "externalOpenFile": existing_file(external_target),
+            "openRequestSeq": seq if is_external and file_path else None,
+            "capsule": get_capsule_running_info(self.data_dir),
+            "siblingFiles": siblings,
             "recentFiles": self.state.get_recent_files(),
             "workspaceFiles": ws_files,
             "undo": self.state.get_undo_info(chosen),
@@ -1974,6 +2122,8 @@ class OfficeStudioMcpServer:
                     f"{prefix}[字体样张预览就绪] {fi['name']}\n"
                     f"字体族：{st['family']} ({st['subfamily']}) | 字形数 {st['glyphCount']:,}"
                 )
+            if itype == "text":
+                return f"{prefix}[文本预览就绪] {fi['name']}（{st['lineCount']:,} 行，{st['charCount']:,} 字符）"
             return f"{prefix}[邮件/日程/名片预览就绪] {fi['name']} ({fi['path']})"
 
         if kind == "excel":
@@ -1987,6 +2137,8 @@ class OfficeStudioMcpServer:
             )
 
         if kind == "ppt":
+            if Path(fi["path"]).suffix.lower() == ".pdf":
+                return f"{prefix}[PDF 预览就绪] {fi['name']}（{st['slideCount']} 页）\n路径：{fi['path']}"
             titles = " / ".join(s["title"] for s in payload.get("slides", [])[:6])
             return (
                 f"{prefix}[PPT 演示文稿预览就绪] {fi['name']}\n"
@@ -2024,6 +2176,7 @@ class OfficeStudioMcpServer:
                     workspace_dir=args.get("workspace_dir"),
                     focus_query=args.get("focus_query"),
                     include_full_bundle=False,
+                    is_external=bool(args.get("file_path")),
                 )
                 text = self._format_summary_text(payload)
                 return {
@@ -2284,6 +2437,7 @@ class OfficeStudioMcpServer:
                 pick_res = pick_office_file_native(
                     initial_dir=args.get("initial_dir"),
                     filter_index=int(args.get("filter_index", 1)),
+                    supported_extensions=OFFICE_EXTS,
                 )
                 if not pick_res.get("cancelled") and pick_res.get("filePath"):
                     self.state.record_open(pick_res["filePath"])
@@ -2340,6 +2494,110 @@ class OfficeStudioMcpServer:
                     "structuredContent": ext_res,
                 }
 
+            if name == "app_resolve_drop":
+                self.state.reload_from_disk()
+                resolved = resolve_dropped_item(
+                    drop_data=args,
+                    active_file=self.state.get_active_file(),
+                    recent_files=self.state.get_recent_files(),
+                    known_workspaces=self.state._state.get("knownWorkspaces") or [],
+                )
+                if resolved is not None:
+                    norm = self.state.record_open(str(resolved), is_external=False)
+                    return {
+                        "content": [{"type": "text", "text": norm}],
+                        "structuredContent": {"resolved": True, "filePath": norm},
+                    }
+                return {
+                    "content": [{"type": "text", "text": "unresolved"}],
+                    "structuredContent": {"resolved": False},
+                }
+
+            if name == "app_open_clipboard":
+                self.state.reload_from_disk()
+                clip_data = read_os_clipboard_payload()
+                resolved = resolve_dropped_item(
+                    drop_data=clip_data,
+                    active_file=self.state.get_active_file(),
+                    recent_files=self.state.get_recent_files(),
+                    known_workspaces=self.state._state.get("knownWorkspaces") or [],
+                )
+                if resolved is not None:
+                    norm = self.state.record_open(str(resolved), is_external=False)
+                    return {
+                        "content": [{"type": "text", "text": norm}],
+                        "structuredContent": {"resolved": True, "filePath": norm},
+                    }
+                return {
+                    "content": [{"type": "text", "text": "unresolved"}],
+                    "structuredContent": {
+                        "resolved": False,
+                        "error": "剪贴板中未检测到可识别的文档链接、文件路径或文件名（可在左侧右键文件点「复制链接」或选中文件名按 Ctrl+C 后再点此按钮）。",
+                    },
+                }
+
+            if name == "app_upload_dropped_chunk":
+                st_res = stage_dropped_blob_chunk(
+                    staging_dir=self.state.dropped_dir,
+                    upload_id=str(args["upload_id"]),
+                    file_name=str(args["file_name"]),
+                    chunk_index=int(args["chunk_index"]),
+                    total_chunks=int(args["total_chunks"]),
+                    chunk_base64=str(args["chunk_base64"]),
+                )
+                if st_res.get("done") and st_res.get("filePath"):
+                    self.state.record_open(st_res["filePath"], is_external=False)
+                return {
+                    "content": [{"type": "text", "text": "ok"}],
+                    "structuredContent": st_res,
+                }
+
+            if name == "app_check_external_open":
+                info = self.state.get_external_sync_info()
+                return {
+                    "content": [{"type": "text", "text": "ok"}],
+                    "structuredContent": info,
+                }
+
+            if name == "app_log_ui_event":
+                try:
+                    ev = str(args.get("event", ""))[:64]
+                    det = str(args.get("detail", ""))[:500]
+                    ts = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                    with (self.data_dir / "ui_events.log").open("a", encoding="utf-8") as lf:
+                        lf.write(f"[{ts}] {ev}: {det}\n")
+                except Exception:
+                    pass
+                return {
+                    "content": [{"type": "text", "text": "ok"}],
+                    "structuredContent": {"ok": True},
+                }
+
+            if name == "app_get_conversation_radar":
+                self.state.reload_from_disk()
+                max_c = int(args.get("max_conversations", 12))
+                convs = scan_conversation_radar(
+                    supported_exts=OFFICE_EXTS,
+                    classify_fn=classify_office_ext,
+                    skip_code_exts=TEXT_CODE_EXTS,
+                    extra_transcripts=self.state._state.get("knownTranscripts") or [],
+                    max_conversations=max_c,
+                )
+                return {
+                    "content": [{"type": "text", "text": f"conversations={len(convs)}"}],
+                    "structuredContent": {"conversations": convs},
+                }
+
+            if name == "app_toggle_drop_capsule":
+                en = args.get("enable")
+                cap_res = launch_or_toggle_capsule(
+                    self.data_dir, enable=bool(en) if isinstance(en, bool) else None
+                )
+                return {
+                    "content": [{"type": "text", "text": "ok"}],
+                    "structuredContent": cap_res,
+                }
+
             return {
                 "isError": True,
                 "content": [{"type": "text", "text": f"未知工具：{name}"}],
@@ -2373,7 +2631,7 @@ class OfficeStudioMcpServer:
                         },
                         "serverInfo": {
                             "name": "office-studio",
-                            "version": "2.0.0",
+                            "version": "3.1.1",
                         },
                     },
                 }
@@ -2410,7 +2668,7 @@ class OfficeStudioMcpServer:
 
             if method == "resources/read":
                 uri = params.get("uri", "")
-                if uri != APP_URI:
+                if uri != APP_URI and not uri.startswith("ui://word-studio/"):
                     return {
                         "jsonrpc": "2.0",
                         "id": req_id,
@@ -2422,7 +2680,7 @@ class OfficeStudioMcpServer:
                     "result": {
                         "contents": [
                             {
-                                "uri": APP_URI,
+                                "uri": uri or APP_URI,
                                 "mimeType": RESOURCE_MIME_TYPE,
                                 "text": self.read_app_html(),
                                 "_meta": {"ui": {"prefersBorder": False}},
@@ -2507,7 +2765,7 @@ def main() -> None:
     data_dir = (
         Path(args.data_dir).expanduser().resolve()
         if args.data_dir
-        else (Path.home() / ".gemini" / "config" / "plugin_data" / "word-studio")
+        else default_data_dir()
     )
     html_path = (
         Path(args.html_path).expanduser().resolve()

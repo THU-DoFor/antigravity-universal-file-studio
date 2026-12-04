@@ -25,7 +25,6 @@ import datetime as dt
 import email
 from email import policy
 import gzip
-import hashlib
 import html as html_lib
 import io
 import json
@@ -41,7 +40,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from excel_engine import col_idx_to_letter, format_cell_display
-from ppt_engine import find_soffice_cli
+from ppt_engine import ensure_slide_cache, find_soffice_cli
 
 # Register HEIC/HEIF/AVIF support in Pillow if pillow-heif is installed
 try:
@@ -99,13 +98,19 @@ DATA_GRID_EXTS = {
     ".hdf5",
 }
 
-EBOOK_FITZ_EXTS = {".epub", ".mobi", ".fb2", ".xps", ".oxps", ".cbz"}
+EBOOK_FITZ_EXTS = {".pdf", ".epub", ".mobi", ".fb2", ".xps", ".oxps", ".cbz"}
 VISIO_EXTS = {".vsdx", ".vsd"}
 
 ARCHIVE_EXTS = {".zip", ".7z", ".tar", ".tgz", ".gz", ".bz2", ".xz"}
 NOTEBOOK_EXTS = {".ipynb"}
 EMAIL_EXTS = {".eml", ".msg", ".ics", ".vcf"}
 FONT_EXTS = {".ttf", ".otf", ".woff", ".woff2"}
+TEXT_CODE_EXTS = {
+    ".md", ".markdown", ".tex", ".bib", ".txt", ".log",
+    ".json", ".yaml", ".yml", ".toml", ".ini", ".cfg",
+    ".py", ".js", ".ts", ".jsx", ".tsx", ".sh", ".ps1", ".bat",
+    ".sql", ".xml", ".html", ".htm", ".css", ".c", ".cpp", ".h", ".hpp", ".m", ".r",
+}
 
 WPS_WORD_EXTS = {".wps"}
 WPS_EXCEL_EXTS = {".et", ".ods"}
@@ -368,12 +373,12 @@ def analyze_image_file(
         }
 
 
-def convert_image_format(file_path: str, target_ext: str) -> Dict[str, Any]:
+def convert_image_format(file_path: str, target_ext: str, output_path: Optional[Path] = None) -> Dict[str, Any]:
     from PIL import Image, ImageOps
 
     src = Path(file_path).expanduser().resolve()
     target_ext = target_ext.lower().lstrip(".")
-    dst = src.with_suffix(f".{target_ext}")
+    dst = output_path if output_path is not None else src.with_suffix(f".{target_ext}")
     if dst == src:
         dst = src.with_name(f"{src.stem}_converted.{target_ext}")
 
@@ -618,22 +623,28 @@ def analyze_scientific_data(
 
     if ext in (".npy", ".npz"):
         if ext == ".npy":
-            arr = np.load(str(p), allow_pickle=False)
-            arrays = {f"array {arr.shape} ({arr.dtype})": arr}
+            arr = np.load(str(p), mmap_mode="r", allow_pickle=False)
+            chosen = f"array {arr.shape} ({arr.dtype})"
+            keys = [chosen]
         else:
-            npz = np.load(str(p), allow_pickle=False)
-            arrays = {k: npz[k] for k in npz.files}
-        keys = list(arrays.keys()) or ["empty"]
-        chosen = sheet_name if sheet_name in keys else keys[0]
-        arr = arrays[chosen]
+            with np.load(str(p), allow_pickle=False) as archive:
+                keys = archive.files
+                if not keys:
+                    return _dataframe_to_grid_payload(pd.DataFrame(), fi, ["(空)"], "(空)")
+                chosen = sheet_name if sheet_name in keys else keys[0]
+                arr = archive[chosen]
+        rows = arr.shape[0] if arr.ndim else 1
+        cols = int(np.prod(arr.shape[1:])) if arr.ndim > 1 else 1
         if arr.ndim == 0:
             df = pd.DataFrame([[arr.item()]])
         elif arr.ndim == 1:
             df = pd.DataFrame(arr[:max_rows], columns=[chosen])
         else:
-            reshaped = arr.reshape(arr.shape[0], -1)
+            reshaped = arr.reshape(rows, cols)
             df = pd.DataFrame(reshaped[:max_rows, :max_cols])
-        return _dataframe_to_grid_payload(df, fi, keys, chosen, max_rows, max_cols)
+        payload = _dataframe_to_grid_payload(df, fi, keys, chosen, max_rows, max_cols)
+        payload["stats"].update(totalRows=rows, totalCols=cols)
+        return payload
 
     if ext in (".h5", ".hdf5"):
         import h5py
@@ -710,21 +721,15 @@ def export_scientific_data_to_xlsx(file_path: str, sheet_name: Optional[str] = N
 
 
 def ensure_ebook_or_visio_cache(file_path: Path, cache_root: Path) -> Path:
+    return ensure_slide_cache(file_path, cache_root, "paginated|", _render_paginated_file)
+
+
+def _render_paginated_file(file_path: Path, slot: Path) -> dict:
     import fitz
 
     fitz.TOOLS.mupdf_display_errors(False)
     fitz.TOOLS.mupdf_display_warnings(False)
 
-    st = file_path.stat()
-    digest = hashlib.sha1(
-        f"paginated|{file_path.resolve()}|{st.st_mtime_ns}|{st.st_size}".encode("utf-8")
-    ).hexdigest()[:16]
-    slot = cache_root / digest
-    meta_file = slot / "meta.json"
-    if meta_file.is_file():
-        return slot
-
-    slot.mkdir(parents=True, exist_ok=True)
     ext = file_path.suffix.lower()
 
     if ext in VISIO_EXTS:
@@ -782,18 +787,21 @@ def ensure_ebook_or_visio_cache(file_path: Path, cache_root: Path) -> Path:
 
         # Also save a rendered deck.pdf for fast random-access HD page renders!
         if doc_target != (slot / "deck.pdf"):
-            pdf_bytes = doc.convert_to_pdf()
-            (slot / "deck.pdf").write_bytes(pdf_bytes)
+            if ext == ".pdf":
+                shutil.copy2(doc_target, slot / "deck.pdf")
+            else:
+                pdf_bytes = doc.convert_to_pdf()
+                (slot / "deck.pdf").write_bytes(pdf_bytes)
 
     with fitz.open(str(slot / "deck.pdf")) as pdf_doc:
         page_count = min(len(pdf_doc), 300)
         for i in range(page_count):
             page = pdf_doc[i]
-            # Limit filmstrip inline JPEG thumbnails to first 60 pages so bundle stays small
-            if i < 60:
-                sc = 220.0 / max(1.0, page.rect.width)
+            # Limit filmstrip inline JPEG thumbnails to first 36 pages so bundle opens in <0.25s
+            if i < 36:
+                sc = 190.0 / max(1.0, page.rect.width)
                 pix = page.get_pixmap(matrix=fitz.Matrix(sc, sc), alpha=False)
-                thumbs_b64.append(base64.b64encode(pix.tobytes("jpeg", jpg_quality=72)).decode("ascii"))
+                thumbs_b64.append(base64.b64encode(pix.tobytes("jpeg", jpg_quality=70)).decode("ascii"))
             else:
                 thumbs_b64.append("")
             titles.append(page_to_title.get(i, f"第 {i + 1} 页"))
@@ -802,15 +810,13 @@ def ensure_ebook_or_visio_cache(file_path: Path, cache_root: Path) -> Path:
                 pix_hd = page.get_pixmap(matrix=fitz.Matrix(sc_hd, sc_hd), alpha=False)
                 (slot / "slide_0.png").write_bytes(pix_hd.tobytes("png"))
 
-    meta = {
+    return {
         "slideCount": page_count,
         "widthPt": w_pt,
         "heightPt": h_pt,
         "titles": titles,
         "thumbsJpegBase64": thumbs_b64,
     }
-    meta_file.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
-    return slot
 
 
 def analyze_ebook_or_visio(file_path: str, cache_root: Path) -> Dict[str, Any]:
@@ -1096,6 +1102,25 @@ def analyze_inspector_file(file_path: str) -> Dict[str, Any]:
             },
             "attachments": [],
             "bodyText": txt[:30000],
+        }
+
+    if ext in TEXT_CODE_EXTS:
+        txt = p.read_text(encoding="utf-8", errors="replace")
+        line_cnt = txt.count("\n") + 1
+        return {
+            "docKind": "inspector",
+            "inspectorType": "text",
+            "canEdit": False,
+            "fileInfo": fi,
+            "stats": {"lineCount": line_cnt, "charCount": len(txt)},
+            "headers": {
+                "subject": f"{p.name}（共 {line_cnt:,} 行 · {len(txt):,} 字符）",
+                "from": str(p),
+                "to": "",
+                "date": fi["modifiedAt"],
+            },
+            "attachments": [],
+            "bodyText": txt[:80000],
         }
 
     raise ValueError(f"未识别的文件格式：{ext}")

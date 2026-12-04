@@ -15,7 +15,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Collection, Dict, Optional
 
 WIN32_PICKER_SCRIPT = r"""
 import ctypes, json, os, sys
@@ -49,10 +49,14 @@ class OPENFILENAMEW(ctypes.Structure):
     ]
 
 try:
-    ctypes.windll.shcore.SetProcessDpiAwareness(2)
+    aware = ctypes.windll.shcore.SetProcessDpiAwareness
+    aware.argtypes, aware.restype = [ctypes.c_int], ctypes.c_long
+    aware(2)
 except Exception:
     try:
-        ctypes.windll.user32.SetProcessDPIAware()
+        aware = ctypes.windll.user32.SetProcessDPIAware
+        aware.argtypes, aware.restype = [], wintypes.BOOL
+        aware()
     except Exception:
         pass
 
@@ -76,28 +80,42 @@ filters = (
     "所有文件 (*.*)\0*.*\0\0"
 )
 
-buf = ctypes.create_unicode_buffer(4096)
+if len(sys.argv) > 3 and sys.argv[3]:
+    title, _, rest = filters.split("\0", 2)
+    filters = title + "\0" + sys.argv[3] + "\0" + rest
+
+foreground = ctypes.windll.user32.GetForegroundWindow
+foreground.argtypes, foreground.restype = [], wintypes.HWND
+open_file = ctypes.windll.comdlg32.GetOpenFileNameW
+open_file.argtypes, open_file.restype = [ctypes.POINTER(OPENFILENAMEW)], wintypes.BOOL
+buf = ctypes.create_unicode_buffer(32768)
 ofn = OPENFILENAMEW()
 ofn.lStructSize = ctypes.sizeof(OPENFILENAMEW)
-ofn.hwndOwner = ctypes.windll.user32.GetForegroundWindow()
+ofn.hwndOwner = foreground()
 ofn.lpstrFilter = filters
 ofn.nFilterIndex = filter_idx
 ofn.lpstrFile = ctypes.cast(buf, wintypes.LPWSTR)
-ofn.nMaxFile = 4096
+ofn.nMaxFile = len(buf)
 ofn.lpstrInitialDir = init_dir
 ofn.lpstrTitle = "选择要在全能文件预览工作台中打开的文件"
 ofn.Flags = 0x00080000 | 0x00001000 | 0x00000800 | 0x00000008 | 0x00000004
 
-ok = ctypes.windll.comdlg32.GetOpenFileNameW(ctypes.byref(ofn))
+ok = open_file(ctypes.byref(ofn))
 if ok and buf.value:
     sys.stdout.write(json.dumps({"cancelled": False, "filePath": buf.value}, ensure_ascii=False))
 else:
+    extended_error = ctypes.windll.comdlg32.CommDlgExtendedError
+    extended_error.argtypes, extended_error.restype = [], wintypes.DWORD
+    code = extended_error()
+    if code:
+        raise OSError(f"Windows 文件选择器错误 0x{code:04x}")
     sys.stdout.write(json.dumps({"cancelled": True}, ensure_ascii=False))
 """
 
 
 def pick_office_file_native(
-    initial_dir: Optional[str] = None, filter_index: int = 1
+    initial_dir: Optional[str] = None, filter_index: int = 1,
+    supported_extensions: Collection[str] = (),
 ) -> Dict[str, Any]:
     start_dir = (
         str(Path(initial_dir).resolve())
@@ -116,6 +134,7 @@ def pick_office_file_native(
                 WIN32_PICKER_SCRIPT,
                 start_dir,
                 str(filter_index),
+                ";".join("*" + ext for ext in sorted(supported_extensions)),
             ],
             stdin=subprocess.DEVNULL,
             capture_output=True,
