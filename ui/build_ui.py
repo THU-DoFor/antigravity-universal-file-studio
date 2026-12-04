@@ -58,7 +58,7 @@ def main() -> None:
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Office 预览器 · Office Local Studio</title>
+  <title>全能本地文件预览工作台</title>
   <style>
 {css_code}
   </style>
@@ -66,36 +66,37 @@ def main() -> None:
 <body data-paper="white" class="ws-quickedit-enabled">
   <div id="ws-root">
     <!-- Top Primary Action Bar -->
-    <header class="ws-topbar">
-      <div class="ws-topbar-group">
-        <button id="ws-native-open-btn" class="ws-btn ws-btn-primary" title="直接调起本机 Windows 资源管理器选择任意 Word / Excel / PPT 文件">
-          📂 本机选文件
+    <header class="ws-topbar" aria-label="预览工具">
+      <div class="ws-topbar-group ws-openers" role="group" aria-label="打开与切换文件">
+        <button id="ws-native-open-btn" class="ws-btn ws-btn-primary" data-icon="📂" aria-label="选择本机文件" title="选择本机文件"><span>选文件</span></button>
+        <button id="ws-radar-btn" class="ws-btn" data-icon="💬" aria-label="会话雷达" aria-controls="ws-drawer" aria-expanded="false" title="会话雷达 · 浏览各历史会话中的文件"><span>会话</span></button>
+        <button id="ws-capsule-btn" class="ws-btn" data-icon="🧲" aria-label="悬浮拖拽窗" aria-pressed="false" title="悬浮窗 · 将会话中的文件拖到悬浮窗即可预览"><span>悬浮窗</span></button>
+        <button id="ws-paste-open-btn" class="ws-btn" data-icon="📋" aria-label="粘贴打开" title="打开已复制的文件、链接或路径（Ctrl+V）"><span>粘贴</span></button>
+        <button id="ws-clip-suggest-btn" class="ws-btn ws-clip-suggest hidden" data-icon="✨" title="打开刚复制的文件"><span id="ws-clip-name"></span></button>
+        <button id="ws-file-btn" class="ws-file-pill" aria-controls="ws-drawer" aria-expanded="false" title="切换工作区或最近打开的文档">
+          <span id="ws-cur-kind-icon" aria-hidden="true">📄</span>
+          <span id="ws-cur-filename" class="ws-file-name">工作区文档</span>
+          <span class="ws-file-caret" aria-hidden="true">▾</span>
         </button>
-        <button id="ws-file-btn" class="ws-file-pill" title="点击切换工作区或最近打开文档">
-          <span id="ws-cur-kind-icon">📄</span>
-          <span id="ws-cur-filename" class="ws-file-name">切换工作区文档</span>
-          <span style="opacity:0.6;font-size:10px">▾</span>
-        </button>
-        <button id="ws-reveal-btn" class="ws-btn ws-btn-icon" disabled title="在 Windows 资源管理器中定位高亮当前文件">📁</button>
-        <button id="ws-outline-btn" class="ws-btn" title="打开 Word 章节大纲与全文搜索">📑 大纲</button>
-        <button id="ws-ph-btn" class="ws-btn" title="识别【待填】占位项与全文无损替换">🔍 查找替换</button>
+        <button id="ws-reveal-btn" class="ws-btn" data-icon="📁" disabled aria-label="在资源管理器中定位" title="在资源管理器中定位当前文件"></button>
       </div>
-
-      <div class="ws-topbar-group">
-        <button id="ws-upgrade-btn" class="ws-btn ws-btn-amber" style="display:none" title="将旧版 .doc/.xls/.ppt 无损另存升级为新版格式以启用原位编辑"></button>
-        <button id="ws-quickedit-toggle" class="ws-btn active" title="开启后双击任意段落或单元格即可无损写回">✏️ 双击快改</button>
-        <button id="ws-undo-btn" class="ws-btn" disabled title="撤销上一次修改">↩ 撤销</button>
-        <button id="ws-reload-btn" class="ws-btn ws-btn-icon" disabled title="从磁盘重新读取刷新">🔄</button>
-        <button id="ws-attach-ctx-btn" class="ws-btn" style="display:none" title="将当前文档挂载到下一条对话">📎 引用至对话</button>
-        <button id="ws-export-pdf-btn" class="ws-btn ws-btn-primary" disabled title="高保真一键导出为 PDF">📕 导出 PDF</button>
+      <div class="ws-topbar-group ws-actions" role="group" aria-label="当前文档操作">
+        <button id="ws-upgrade-btn" class="ws-btn ws-btn-amber" data-icon="✨" style="display:none"><span></span></button>
+        <button id="ws-outline-btn" class="ws-btn" data-icon="📑" aria-controls="ws-drawer" aria-expanded="false" aria-label="章节大纲" title="章节大纲与全文检索"><span>大纲</span></button>
+        <button id="ws-ph-btn" class="ws-btn" data-icon="🔍" aria-controls="ws-drawer" aria-expanded="false" aria-label="查找替换" title="查找替换与待填项"><span>替换</span></button>
+        <button id="ws-quickedit-toggle" class="ws-btn active" data-icon="✏️" aria-label="双击快改" aria-pressed="true" title="双击段落或单元格进行快改"><span>快改</span></button>
+        <button id="ws-undo-btn" class="ws-btn" data-icon="↩" disabled aria-label="撤销上一次修改" title="撤销上一次修改"></button>
+        <button id="ws-reload-btn" class="ws-btn" data-icon="🔄" disabled aria-label="重新加载" title="从磁盘重新加载"></button>
+        <button id="ws-attach-ctx-btn" class="ws-btn" data-icon="📎" style="display:none" aria-label="引用至对话" title="将当前文档引用至对话"><span>引用</span></button>
+        <button id="ws-export-pdf-btn" class="ws-btn" data-icon="📕" disabled aria-label="导出 PDF" title="导出 PDF"><span>PDF</span></button>
       </div>
     </header>
 
     <!-- Sub-bar: Format-Aware HUD & Zoom Controls -->
     <div class="ws-subbar">
-      <div id="ws-stats-pill" class="ws-stats-pill" title="查看详细文档统计指标">
+      <button id="ws-stats-pill" class="ws-stats-pill" type="button" disabled>
         <span>📊 支持 Word / Excel / PPT 全格式本地预览与无损快改</span>
-      </div>
+      </button>
 
       <div id="ws-word-zoom-group" class="ws-zoom-bar">
         <button id="ws-paper-btn" class="ws-btn" style="padding:3px 7px;font-size:11.5px" title="切换纸张底色">📄 白纸</button>
@@ -114,6 +115,9 @@ def main() -> None:
       </div>
     </div>
 
+    <!-- Same-Folder Sibling Quick Switcher Bar -->
+    <div id="ws-sibling-bar" class="ws-sibling-bar hidden"></div>
+
     <!-- Excel Formula Bar & Instant Row Filter (Visible in Excel Mode) -->
     <div id="ws-fx-bar" class="ws-fx-bar hidden">
       <span id="ws-cell-addr" class="ws-cell-addr">A1</span>
@@ -128,18 +132,20 @@ def main() -> None:
       <div id="ws-loading" class="ws-loading-bar"></div>
 
       <!-- Collapsible Drawer -->
-      <aside id="ws-drawer" class="ws-drawer hidden">
+      <aside id="ws-drawer" class="ws-drawer hidden" aria-labelledby="ws-drawer-title">
         <div class="ws-drawer-header">
           <span id="ws-drawer-title">Office 文档中心</span>
-          <button id="ws-drawer-close" class="ws-btn ws-btn-icon" style="padding:2px 6px" title="收起侧栏">✕</button>
+          <button id="ws-drawer-close" class="ws-btn ws-btn-icon" aria-label="收起侧栏" title="收起侧栏（Esc）">✕</button>
         </div>
         <div class="ws-drawer-tabs">
-          <button class="ws-tab-btn active" data-tab="outline">大纲/检索</button>
+          <button class="ws-tab-btn active" data-tab="radar">会话雷达</button>
+          <button class="ws-tab-btn" data-tab="outline">大纲/检索</button>
           <button class="ws-tab-btn" data-tab="replace">待填/替换</button>
           <button class="ws-tab-btn" data-tab="files">文档库</button>
         </div>
         <div id="ws-drawer-body" class="ws-drawer-body"></div>
       </aside>
+      <button id="ws-drawer-dismiss" class="ws-drawer-dismiss" tabindex="-1" aria-label="收起侧栏"></button>
 
       <!-- Document Stage Viewport -->
       <main id="ws-viewport" class="ws-viewport">
@@ -187,6 +193,10 @@ def main() -> None:
 
   <!-- Toast Banner -->
   <div id="ws-toast" class="ws-toast hidden"></div>
+  <!-- Full-Window Drop Shield -->
+  <div id="ws-drop-shield" class="ws-drop-shield hidden">
+    📥 松开鼠标立即切换预览该文件（全面兼容 Word / PDF / PPT / Excel / 科研数据 / 照片图像 / 代码文本）
+  </div>
 
   <!-- Inline Bundled Libraries -->
   <script>
@@ -204,7 +214,7 @@ def main() -> None:
 """
 
     out_path = ui_dir / "app.html"
-    out_path.write_text(html, encoding="utf-8")
+    out_path.write_text(html, encoding="utf-8", newline="\n")
     size_kb = out_path.stat().st_size / 1024
     print(f"Built {out_path} successfully ({size_kb:.1f} KiB)")
 

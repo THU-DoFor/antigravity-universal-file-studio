@@ -14,12 +14,10 @@
     inspector: "📦",
   };
 
-  const state = {
-    connected: false,
-    hostCaps: {},
+  const documentDefaults = () => ({
     hasDocument: false,
-    docKind: "word", // "word" | "excel" | "ppt"
-    canEdit: true,
+    docKind: null,
+    canEdit: false,
     legacyUpgradeExt: null,
     localBlobOnly: false,
     fileInfo: null,
@@ -32,9 +30,6 @@
     nodes: {},
     renderedPages: 0,
     naturalPaperWidth: 794,
-    zoomMode: "fit",
-    paperTone: "white",
-    quickEditEnabled: true,
 
     // Excel state
     sheetNames: [],
@@ -57,7 +52,6 @@
     exif: [],
     imgZoom: 1,
     imgRot: 0,
-    imgBg: "checker", // "checker" | "dark" | "white"
 
     // Inspector state (Archive / Notebook / Email / Font)
     inspectorType: "",
@@ -70,15 +64,31 @@
     fontBase64: "",
     fontMime: "",
     archiveFilter: "",
+    siblingFiles: [],
+    undo: { canUndo: false, undoCount: 0, lastSummary: null },
+    isEstimatedPages: false,
+    editingTarget: null,
+    searchQuery: "",
+  });
 
-    // Shared UI state
+  const state = {
+    ...documentDefaults(),
+    connected: false,
+    hostCaps: {},
+    zoomMode: "fit",
+    paperTone: "white",
+    quickEditEnabled: true,
+    imgBg: "checker",
     recentFiles: [],
     workspaceFiles: [],
-    undo: { canUndo: false, undoCount: 0, lastSummary: null },
+    conversationRadar: null,
+    radarLoading: false,
+    radarFilter: "",
+    capsuleRunning: false,
+    clipboardFile: null,
+    lastExternalSeq: -1,
     drawerOpen: false,
     drawerTab: "outline", // "outline" | "replace" | "files"
-    searchQuery: "",
-    editingTarget: null, // { mode: "word"|"ppt"|"excel", nodeId, anchorId, label, text, row, col }
     browserListing: null,
     busy: false,
   };
@@ -110,9 +120,12 @@
   }
 
   function pathToFileUri(winOrPosixPath) {
-    let p = String(winOrPosixPath || "").replace(/\\/g, "/");
-    if (!p.startsWith("/")) p = "/" + p;
-    return "file://" + encodeURI(p);
+    const path = String(winOrPosixPath).replace(/\\/g, "/");
+    const parts = path.split("/").map((part, index) =>
+      index === 0 && /^[A-Za-z]:$/.test(part) ? part : encodeURIComponent(part));
+    const encoded = parts.join("/");
+    if (path.startsWith("//")) return "file:" + encoded;
+    return (path.startsWith("/") ? "file://" : "file:///") + encoded;
   }
 
   let toastTimer = null;
@@ -137,14 +150,33 @@
     }, actionLabel ? 8000 : 4200);
   }
 
+  let busyCount = 0;
+  let waitingForHost = false;
+  let pendingExternal = null;
+  let documentRequest = 0;
+  let displayedRequest = 0;
+  let documentQueue = Promise.resolve();
+
+  function updateBusy() {
+    state.busy = busyCount > 0 || waitingForHost;
+    el("ws-loading").classList.toggle("active", state.busy);
+    if (!state.busy && pendingExternal) queueMicrotask(drainExternalOpen);
+  }
+
   function setBusy(flag) {
-    state.busy = flag;
-    el("ws-loading").classList.toggle("active", !!flag);
+    busyCount += flag ? 1 : -1;
+    updateBusy();
+  }
+
+  function documentStillCurrent() {
+    const request = documentRequest;
+    const displayed = displayedRequest;
+    return () => request === documentRequest && displayed === displayedRequest;
   }
 
   // ---------------- MCP App Bridge ----------------
   const app = new App(
-    { name: "Office Local Studio", version: "2.0.0" },
+    { name: "Office Local Studio", version: "3.1.1" },
     {},
     { autoResize: false }
   );
@@ -164,35 +196,50 @@
     }
   }
 
-  app.ontoolinput = ({ arguments: args }) => {
-    setBusy(true);
-    if (args && args.file_path) {
-      el("ws-cur-filename").textContent = args.file_path.split(/[\\/]/).pop();
-    }
+  app.ontoolinput = () => {
+    waitingForHost = true;
+    updateBusy();
   };
 
   app.ontoolresult = async (result) => {
     try {
       const data = result && result.structuredContent;
-      if (data) {
-        ingestMetadata(data);
-        if (data.hasDocument && data.fileInfo && data.fileInfo.path) {
-          await loadFullDocumentFromServer(data.fileInfo.path, {
-            focusQuery: data.focusQuery || "",
-            preserveScroll: false,
-          });
-        } else {
-          renderEmptyView();
+      if (!data) return;
+      if (Number.isSafeInteger(data.openRequestSeq)) {
+        queueExternalOpen(data.openRequestSeq, data.fileInfo?.path, data.focusQuery);
+        return;
+      }
+      if (Number.isSafeInteger(data.externalSeq)) {
+        if (data.externalSeq < state.lastExternalSeq || pendingExternal) return;
+        if (state.lastExternalSeq >= 0 && data.externalSeq > state.lastExternalSeq && data.externalOpenFile) {
+          queueExternalOpen(data.externalSeq, data.externalOpenFile);
+          return;
         }
+        // Opening the studio without an explicit path restores its active document.
+        // A newer signal may already have been applied while the host was replying.
+        if (data.externalSeq === state.lastExternalSeq && documentRequest) return;
+        state.lastExternalSeq = data.externalSeq;
+      }
+      if (data.hasDocument && data.fileInfo?.path) {
+        await loadFullDocumentFromServer(data.fileInfo.path, { focusQuery: data.focusQuery });
+      } else if (data.hasDocument === false) {
+        ++documentRequest;
+        resetDocumentView(null);
+        ingestMetadata(data);
+        renderEmptyView();
       }
     } catch (err) {
       showToast(`加载失败：${err.message || err}`, "error");
     } finally {
-      setBusy(false);
+      waitingForHost = false;
+      updateBusy();
     }
   };
 
-  app.ontoolcancelled = () => setBusy(false);
+  app.ontoolcancelled = () => {
+    waitingForHost = false;
+    updateBusy();
+  };
   app.onhostcontextchanged = (ctx) => applyHostCtx(ctx);
 
   async function callTool(name, args = {}) {
@@ -264,86 +311,117 @@
     if ("fontBase64" in data) state.fontBase64 = data.fontBase64 || "";
     if (data.fontMime) state.fontMime = data.fontMime;
 
+    if (data.siblingFiles) state.siblingFiles = data.siblingFiles;
     if (data.recentFiles) state.recentFiles = data.recentFiles;
     if (data.workspaceFiles) state.workspaceFiles = data.workspaceFiles;
+    if (data.capsule && typeof data.capsule.running === "boolean") {
+      state.capsuleRunning = data.capsule.running;
+    }
     if (data.undo) state.undo = data.undo;
     state.localBlobOnly = false;
-    refreshChrome();
   }
 
   // ---------------- Unified Document Loader ----------------
-  async function loadFullDocumentFromServer(filePath, opts = {}) {
-    const { preserveScroll = false, focusQuery = "", flashAnchorId = null } = opts;
+  function resetDocumentView(kind) {
+    Object.assign(state, documentDefaults());
     const viewport = el("ws-viewport");
-    const prevScrollTop = viewport.scrollTop;
+    const host = el("ws-canvas-host");
+    const paper = !kind || kind === "word";
+    viewport.style.padding = paper ? "18px 14px 48px" : "0";
+    viewport.style.overflow = paper || kind === "inspector" ? "auto" : "hidden";
+    viewport.scrollTop = viewport.scrollLeft = 0;
+    host.replaceChildren();
+    host.style.width = paper ? "auto" : "100%";
+    host.style.height = paper || kind === "inspector" ? "auto" : "100%";
+    host.style.zoom = "1";
+    el("ws-excel-filter-input").value = "";
+    el("ws-fx-input").value = "";
+    closeEditor();
+    el("ws-stats-backdrop").classList.add("hidden");
+    el("ws-dyn-font-style")?.remove();
+    if (kind !== "word" && ["outline", "replace"].includes(state.drawerTab)) {
+      state.drawerOpen = false;
+      state.drawerTab = "files";
+      el("ws-drawer").classList.add("hidden");
+    }
+  }
 
+  // Read and render into a detached stage. Only the current request may commit it.
+  async function prepareWordStage(filePath, request) {
+    const readChunk = (index) => callTool("app_read_docx_chunk", {
+      file_path: filePath,
+      chunk_index: index,
+    });
+    const first = await readChunk(0);
+    const parts = [base64ToUint8Array(first.chunkBase64)];
+    for (let start = 1; start < first.totalChunks; start += 3) {
+      if (request !== documentRequest) return null;
+      const jobs = [];
+      for (let i = start; i < Math.min(first.totalChunks, start + 3); i++) jobs.push(readChunk(i));
+      const chunks = await Promise.all(jobs);
+      for (const chunk of chunks) parts.push(base64ToUint8Array(chunk.chunkBase64));
+    }
+    if (request !== documentRequest) return null;
+    return createWordStage(new Blob(parts, {
+      type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    }));
+  }
+
+  function loadFullDocumentFromServer(filePath, opts = {}) {
+    const request = ++documentRequest;
     setBusy(true);
-    try {
-      const bundle = await callTool("app_get_doc_bundle", { file_path: filePath });
-      state.slideHdCache = {};
+    const load = async () => {
+      if (request !== documentRequest) return false;
+      const viewport = el("ws-viewport");
+      const preserve = opts.preserveScroll && state.fileInfo?.path === filePath;
+      const prevScrollTop = preserve ? viewport.scrollTop : 0;
+      const slide = preserve ? state.activeSlideIndex : 0;
+      const args = { file_path: filePath };
+      if (preserve && state.activeSheet) args.sheet_name = state.activeSheet;
+      const bundle = await callTool("app_get_doc_bundle", args);
+      if (request !== documentRequest) return false;
+      if (!bundle.hasDocument || !bundle.fileInfo) throw new Error("未收到文件预览数据");
+      const stage = bundle.docKind === "word" ? await prepareWordStage(filePath, request) : null;
+      if (request !== documentRequest) return false;
+      if (state.fileInfo?.path !== bundle.fileInfo.path) state.zoomMode = "fit";
+      const directoryChanged = state.fileInfo?.parentDir !== bundle.fileInfo.parentDir;
+      if (directoryChanged) {
+        ++directoryRequest;
+        state.browserListing = null;
+      }
+      resetDocumentView(bundle.docKind);
+      displayedRequest = request;
       ingestMetadata(bundle);
-
       if (state.docKind === "word") {
-        viewport.style.padding = "18px 14px 48px 14px";
-        viewport.style.overflow = "auto";
-        const firstChunk = await callTool("app_read_docx_chunk", {
-          file_path: filePath,
-          chunk_index: 0,
-        });
-        const totalChunks = firstChunk.totalChunks || 1;
-        const parts = [base64ToUint8Array(firstChunk.chunkBase64)];
-        for (let idx = 1; idx < totalChunks; idx++) {
-          const ck = await callTool("app_read_docx_chunk", {
-            file_path: filePath,
-            chunk_index: idx,
-          });
-          parts.push(base64ToUint8Array(ck.chunkBase64));
-        }
-        const blob = new Blob(parts, {
-          type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-        });
-        await renderDocxBlob(blob, { preserveScroll, prevScrollTop });
-        if (flashAnchorId) {
-          scrollToAnchor(flashAnchorId, "ws-flash-saved", !preserveScroll);
-        } else if (focusQuery) {
-          locateByQuery(focusQuery);
-        }
+        displayWordStage(stage);
+        viewport.scrollTop = prevScrollTop;
+        if (opts.flashAnchorId) scrollToAnchor(opts.flashAnchorId, "ws-flash-saved", !preserve);
+        else if (opts.focusQuery) locateByQuery(opts.focusQuery);
       } else if (state.docKind === "excel") {
-        viewport.style.padding = "0";
-        viewport.style.overflow = "hidden";
-        el("ws-canvas-host").style.zoom = "1";
-        state.selStart = { r: 0, c: 0 };
-        state.selEnd = { r: 0, c: 0 };
         renderExcelWorkbench();
       } else if (state.docKind === "ppt") {
-        viewport.style.padding = "0";
-        viewport.style.overflow = "hidden";
-        el("ws-canvas-host").style.zoom = "1";
-        if (!preserveScroll) {
-          state.activeSlideIndex = 0;
-          state.pptEditPanelOpen = false;
-        }
-        await selectPptSlide(state.activeSlideIndex);
+        renderPptWorkbench();
+        if (state.slides.length) await selectPptSlide(Math.min(slide, state.slides.length - 1));
       } else if (state.docKind === "image") {
-        viewport.style.padding = "0";
-        viewport.style.overflow = "hidden";
-        el("ws-canvas-host").style.zoom = "1";
-        state.imgZoom = 1;
-        state.imgRot = 0;
         renderImageWorkbench();
       } else if (state.docKind === "inspector") {
-        viewport.style.padding = "0";
-        viewport.style.overflow = "auto";
-        el("ws-canvas-host").style.zoom = "1";
-        state.archiveFilter = "";
         renderInspectorWorkbench();
+        viewport.scrollTop = prevScrollTop;
       }
+      if (request !== documentRequest) return false;
       refreshChrome();
-    } catch (err) {
-      showToast(`${err.message || err}`, "error");
-    } finally {
-      setBusy(false);
-    }
+      if (directoryChanged && state.drawerOpen && state.drawerTab === "files") {
+        browseDir(state.fileInfo.parentDir);
+      }
+      return true;
+    };
+    documentQueue = documentQueue.then(load).catch((err) => {
+      if (request === documentRequest) {
+        showToast(`打开失败：${err.message || err}`, "error", "重试", () => loadFullDocumentFromServer(filePath, opts));
+      }
+      return false;
+    }).finally(() => setBusy(false));
+    return documentQueue;
   }
 
   // ---------------- Native Windows Explorer Picker & Reveal ----------------
@@ -353,21 +431,20 @@
       return;
     }
     const btn = el("ws-native-open-btn");
-    const origHtml = btn.innerHTML;
     btn.disabled = true;
-    btn.textContent = "📂 正在选择...";
+    btn.setAttribute("aria-busy", "true");
     try {
       const initDir = state.fileInfo ? state.fileInfo.parentDir : undefined;
       const res = await callTool("app_pick_native_file", initDir ? { initial_dir: initDir } : {});
+      if (res.error) throw new Error(res.error);
       if (!res.cancelled && res.filePath) {
         await loadFullDocumentFromServer(res.filePath);
-        showToast(`已打开：${res.filePath.split(/[\\/]/).pop()}`, "success");
       }
     } catch (err) {
       showToast(`打开资源管理器失败：${err.message || err}`, "error");
     } finally {
       btn.disabled = false;
-      btn.innerHTML = origHtml;
+      btn.removeAttribute("aria-busy");
     }
   }
 
@@ -389,8 +466,9 @@
         file_path: state.fileInfo.path,
       });
       if (res.fileInfo && res.fileInfo.path) {
-        await loadFullDocumentFromServer(res.fileInfo.path);
-        showToast(`已无损升级另存为新格式：${res.fileInfo.name}，现可直接双击编辑！`, "success");
+        if (await loadFullDocumentFromServer(res.fileInfo.path)) {
+          showToast(`已升级并另存为：${res.fileInfo.name}`, "success");
+        }
       }
     } catch (err) {
       showToast(`升级转换失败：${err.message || err}`, "error");
@@ -402,10 +480,7 @@
   // ========================================================================
   // 1. WORD WORKBENCH RENDERER
   // ========================================================================
-  async function renderDocxBlob(blob, { preserveScroll = false, prevScrollTop = 0 } = {}) {
-    const host = el("ws-canvas-host");
-    host.style.width = "auto";
-    host.style.height = "auto";
+  async function createWordStage(blob) {
     const stage = document.createElement("div");
 
     await window.docx.renderAsync(blob, stage, null, {
@@ -421,7 +496,11 @@
       ignoreLastRenderedPageBreak: false,
       useBase64URL: true,
     });
+    return stage;
+  }
 
+  function displayWordStage(stage) {
+    const host = el("ws-canvas-host");
     const spans = stage.querySelectorAll('span[id^="__ws_"]');
     spans.forEach((sp) => {
       const p = sp.closest("p");
@@ -449,9 +528,19 @@
       host.appendChild(stage.firstChild);
     }
 
+    // Estimate A4 page count if programmatic .docx lacks cached page-break markers
+    const liveSections = host.querySelectorAll("section.docx");
+    state.isEstimatedPages = false;
+    if (liveSections.length === 1) {
+      const hPx = liveSections[0].scrollHeight || 0;
+      const est = Math.max(1, Math.round(hPx / 1080));
+      if (est > 1) {
+        state.renderedPages = est;
+        state.isEstimatedPages = true;
+      }
+    }
+
     applyZoom();
-    const viewport = el("ws-viewport");
-    viewport.scrollTop = preserveScroll ? prevScrollTop : 0;
   }
 
   // ========================================================================
@@ -571,19 +660,11 @@
       updateExcelSelectionUI();
     });
 
-    window.addEventListener(
-      "mouseup",
-      () => {
-        state.isDraggingCells = false;
-      },
-      { once: false }
-    );
-
     tableEl.addEventListener("dblclick", (e) => {
       const td = e.target.closest && e.target.closest(".ws-excel-cell");
       if (!td) return;
       if (!state.canEdit) {
-        showToast("旧版 .xls 请点击顶栏「升级为 .xlsx」后再编辑单元格", "info");
+        showToast(state.canExportXlsx ? "此数据集为只读，可以导出为 Excel" : "此工作表为只读", "info");
         return;
       }
       const r = parseInt(td.dataset.r, 10);
@@ -673,8 +754,11 @@
     }
   }
 
+  let sheetRequest = 0;
   async function switchExcelSheet(sheetName) {
     if (!state.fileInfo || sheetName === state.activeSheet) return;
+    const current = documentStillCurrent();
+    const request = ++sheetRequest;
     setBusy(true);
     try {
       const data = await callTool("app_read_excel_sheet", {
@@ -682,10 +766,12 @@
         sheet_name: sheetName,
         max_rows: 500,
       });
+      if (!current() || request !== sheetRequest) return;
       ingestMetadata(data);
       state.selStart = { r: 0, c: 0 };
       state.selEnd = { r: 0, c: 0 };
       renderExcelWorkbench();
+      refreshChrome();
     } catch (err) {
       showToast(`切换工作表失败：${err.message}`, "error");
     } finally {
@@ -695,6 +781,7 @@
 
   async function commitExcelCellUpdate(row, col, newValue) {
     if (!state.fileInfo || !state.canEdit) return;
+    const current = documentStillCurrent();
     setBusy(true);
     try {
       const bundle = await callTool("app_update_excel_cells", {
@@ -702,8 +789,10 @@
         sheet_name: state.activeSheet,
         updates: [{ row, col, value: newValue }],
       });
+      if (!current()) return;
       ingestMetadata(bundle);
       renderExcelWorkbench();
+      refreshChrome();
       showToast(`已保存修改（${bundle.editResult ? bundle.editResult.summary : "单元格已更新"}）`, "success");
     } catch (err) {
       showToast(`保存单元格失败：${err.message}`, "error");
@@ -717,6 +806,7 @@
   // ========================================================================
   async function selectPptSlide(idx) {
     if (!state.slides || idx < 0 || idx >= state.slides.length) return;
+    const current = documentStillCurrent();
     state.activeSlideIndex = idx;
     if (!state.slideHdCache[idx] && state.fileInfo) {
       setBusy(true);
@@ -725,7 +815,7 @@
           file_path: state.fileInfo.path,
           slide_index: idx,
         });
-        if (res.imagePngBase64) {
+        if (current() && res.imagePngBase64) {
           state.slideHdCache[idx] = res.imagePngBase64;
         }
       } catch (err) {
@@ -734,7 +824,7 @@
         setBusy(false);
       }
     }
-    renderPptWorkbench();
+    if (current() && state.activeSlideIndex === idx) renderPptWorkbench();
   }
 
   function renderPptWorkbench() {
@@ -974,14 +1064,17 @@
     const nextF = el("ws-img-next");
     const stepFrame = async (targetIdx) => {
       if (!state.fileInfo) return;
+      const current = documentStillCurrent();
       setBusy(true);
       try {
         const d = await callTool("app_read_image_frame", {
           file_path: state.fileInfo.path,
           frame_index: targetIdx,
         });
+        if (!current()) return;
         ingestMetadata(d);
         renderImageWorkbench();
+        refreshChrome();
       } catch (err) {
         showToast(`切换页/帧失败：${err.message}`, "error");
       } finally {
@@ -1175,6 +1268,20 @@
       return;
     }
 
+    if (state.inspectorType === "text") {
+      const hdr = state.headers || {};
+      host.innerHTML = `
+        <div class="ws-inspector-wrap">
+          <div class="ws-card" style="padding:10px 14px">
+            <div style="font-size:14px;font-weight:700">📝 ${escapeHtml(hdr.subject || state.fileInfo.name)}</div>
+            <div style="font-size:11.5px;color:var(--ws-text-muted);margin-top:3px;word-break:break-all">${escapeHtml(hdr.from || "")}</div>
+          </div>
+          <div class="ws-card"><pre class="ws-nb-code">${escapeHtml(state.bodyText)}</pre></div>
+        </div>
+      `;
+      return;
+    }
+
     // Email / ICS / VCF
     const hdr = state.headers || {};
     const atts = state.attachments || [];
@@ -1241,16 +1348,19 @@
           <strong>Stata (.dta) / SPSS (.sav) / Parquet / SQLite / MAT 科研数据</strong> · <strong>EPUB 电子书 / 7z 压缩包 / 字体</strong>
         </div>
         <div style="display:flex;justify-content:center;gap:8px;flex-wrap:wrap">
-          <button class="ws-btn ws-btn-primary" id="ws-empty-explorer-btn" style="padding:7px 14px;font-size:13px">📂 打开本机资源管理器选文件</button>
-          <button class="ws-btn" id="ws-empty-drawer-btn" style="padding:7px 12px">📑 浏览工作区文件</button>
+          <button class="ws-btn ws-btn-primary" id="ws-empty-explorer-btn" style="padding:7px 14px;font-size:13px">📂 本机资源管理器选文件</button>
+          <button class="ws-btn" id="ws-empty-radar-btn" style="padding:7px 12px;font-size:13px">💬 按历史会话选文件</button>
+          <button class="ws-btn" id="ws-empty-capsule-btn" style="padding:7px 12px;font-size:13px">🧲 开启悬浮拖拽胶囊</button>
         </div>
         ${listHtml}
       </div>
     `;
     const expBtn = el("ws-empty-explorer-btn");
     if (expBtn) expBtn.onclick = handlePickNativeExplorerFile;
-    const drwBtn = el("ws-empty-drawer-btn");
-    if (drwBtn) drwBtn.onclick = () => openDrawer("files");
+    const radBtn = el("ws-empty-radar-btn");
+    if (radBtn) radBtn.onclick = () => openDrawer("radar");
+    const capBtn = el("ws-empty-capsule-btn");
+    if (capBtn) capBtn.onclick = handleToggleDropCapsule;
     host.querySelectorAll("[data-open-path]").forEach((row) => {
       row.onclick = () => loadFullDocumentFromServer(row.dataset.openPath);
     });
@@ -1269,7 +1379,7 @@
   }
 
   function applyZoom() {
-    if (state.docKind !== "word") return;
+    if (state.docKind !== "word" || !state.hasDocument) return;
     const host = el("ws-canvas-host");
     if (!host) return;
     const scale = computeScale();
@@ -1281,7 +1391,15 @@
         sel.value = "fit";
       } else {
         sel.options[0].textContent = "适应宽度";
-        sel.value = String(state.zoomMode);
+        const value = String(state.zoomMode);
+        if (!Array.from(sel.options).some((option) => option.value === value)) {
+          const custom = sel.querySelector("[data-custom]") || document.createElement("option");
+          custom.dataset.custom = "";
+          custom.value = value;
+          custom.textContent = `${Math.round(scale * 100)}%`;
+          sel.appendChild(custom);
+        }
+        sel.value = value;
       }
     }
   }
@@ -1289,14 +1407,14 @@
   // ---------------- Chrome & Toolbar Refresh ----------------
   function refreshChrome() {
     const hasDoc = state.hasDocument && (state.fileInfo || state.localBlobOnly);
-    const isWord = state.docKind === "word";
+    const isWord = hasDoc && state.docKind === "word";
     const isExcel = state.docKind === "excel";
     const isPpt = state.docKind === "ppt";
 
     el("ws-cur-kind-icon").textContent = hasDoc ? KIND_BADGE[state.docKind] || "📄" : "📄";
     el("ws-cur-filename").textContent = state.fileInfo
       ? state.fileInfo.name
-      : "切换工作区文档";
+      : "工作区文档";
     el("ws-file-btn").title = state.fileInfo
       ? `当前文档：${state.fileInfo.path}\n点击切换工作区或最近打开文档`
       : "点击切换工作区或最近打开文档";
@@ -1306,20 +1424,25 @@
     el("ws-reload-btn").disabled = !canServerAct;
     el("ws-export-pdf-btn").disabled = !canServerAct;
     el("ws-undo-btn").disabled = !(canServerAct && state.undo && state.undo.canUndo);
-    el("ws-undo-btn").textContent =
-      state.undo && state.undo.undoCount > 0
-        ? `↩ 撤销 (${state.undo.undoCount})`
-        : "↩ 撤销";
+    el("ws-undo-btn").title = state.undo?.canUndo
+      ? `撤销上一次修改（可撤销 ${state.undo.undoCount} 步）`
+      : "撤销上一次修改";
 
     // Legacy format upgrade OR scientific dataset -> .xlsx export button
     const upgBtn = el("ws-upgrade-btn");
     if (canServerAct && state.legacyUpgradeExt) {
       upgBtn.style.display = "inline-flex";
-      upgBtn.textContent = `✨ 升级为 ${state.legacyUpgradeExt} 编辑`;
+      upgBtn.querySelector("span").textContent = "升级";
+      upgBtn.dataset.icon = "✨";
+      upgBtn.title = `另存为 ${state.legacyUpgradeExt} 并启用编辑`;
+      upgBtn.setAttribute("aria-label", upgBtn.title);
       upgBtn.onclick = handleUpgradeLegacyOffice;
     } else if (canServerAct && state.canExportXlsx) {
       upgBtn.style.display = "inline-flex";
-      upgBtn.textContent = `📥 导出为 .xlsx 表格`;
+      upgBtn.querySelector("span").textContent = "XLSX";
+      upgBtn.dataset.icon = "📥";
+      upgBtn.title = "导出为 Excel 表格";
+      upgBtn.setAttribute("aria-label", upgBtn.title);
       upgBtn.onclick = async () => {
         setBusy(true);
         try {
@@ -1345,12 +1468,12 @@
 
     // Hide PDF export on inspector files (archives/fonts/notebooks) where PDF isn't applicable
     el("ws-export-pdf-btn").style.display =
-      state.docKind === "inspector" ? "none" : "inline-flex";
+      !hasDoc || state.docKind === "inspector" || /\.pdf$/i.test(state.fileInfo.path) || state.canExportXlsx ? "none" : "inline-flex";
 
     // Word-specific toolbar buttons
     el("ws-outline-btn").style.display = isWord ? "inline-flex" : "none";
-    el("ws-ph-btn").style.display = isWord ? "inline-flex" : "none";
-    el("ws-quickedit-toggle").style.display = isWord ? "inline-flex" : "none";
+    el("ws-ph-btn").style.display = isWord && state.canEdit ? "inline-flex" : "none";
+    el("ws-quickedit-toggle").style.display = isWord && state.canEdit ? "inline-flex" : "none";
     el("ws-word-zoom-group").style.display = isWord ? "inline-flex" : "none";
 
     // Excel Formula Bar visibility
@@ -1358,18 +1481,16 @@
     el("ws-fx-input").disabled = !state.canEdit;
     el("ws-fx-apply-btn").disabled = !state.canEdit;
 
+    document.body.classList.toggle("ws-quickedit-enabled", !!(isWord && state.canEdit && state.quickEditEnabled));
     if (isWord) {
       const olCount = (state.outline || []).length;
-      el("ws-outline-btn").textContent = olCount > 0 ? `📑 大纲 (${olCount})` : "📑 大纲";
+      el("ws-outline-btn").title = `章节大纲（${olCount} 项）与全文检索`;
       const phCount = state.stats ? state.stats.placeholderCount : 0;
       const phBtn = el("ws-ph-btn");
-      phBtn.textContent = phCount > 0 ? `🏷 待填 (${phCount})` : "🔍 查找替换";
-      phBtn.className =
-        "ws-btn " +
-        (phCount > 0 ? "ws-btn-amber" : "") +
-        (state.drawerOpen && state.drawerTab === "replace" ? " active" : "");
-      document.body.classList.toggle("ws-quickedit-enabled", !!state.quickEditEnabled);
+      phBtn.title = phCount ? `查找替换（${phCount} 处待填）` : "查找替换";
+      phBtn.classList.toggle("ws-btn-amber", phCount > 0);
       el("ws-quickedit-toggle").classList.toggle("active", !!state.quickEditEnabled);
+      el("ws-quickedit-toggle").setAttribute("aria-pressed", String(!!state.quickEditEnabled));
     }
 
     // Attach context button
@@ -1384,13 +1505,16 @@
 
     // Subbar HUD summary
     const hud = el("ws-stats-pill");
+    hud.disabled = !hasDoc || !state.stats;
+    hud.title = hud.disabled ? "" : isWord ? "查看详细文档统计指标" : "查看当前文件路径";
     if (!hasDoc || !state.stats) {
       hud.innerHTML = `<span>📊 支持 Word / Excel / PPT 全格式本地预览与无损快改</span>`;
     } else if (isWord) {
       const s = state.stats;
+      const pagePrefix = state.isEstimatedPages ? "约" : "共";
       const pagesLabel =
         state.renderedPages > 0
-          ? `<span>共 <strong>${state.renderedPages}</strong> 页</span><span class="ws-sep">|</span>`
+          ? `<span>${pagePrefix} <strong>${state.renderedPages}</strong> 页</span><span class="ws-sep">|</span>`
           : "";
       hud.innerHTML =
         `${pagesLabel}` +
@@ -1416,11 +1540,65 @@
         `<span>分辨率 <strong>${s.width} × ${s.height} px</strong> (${escapeHtml(s.mode)})</span><span class="ws-sep">|</span>` +
         `<span>支持滚轮无级缩放与一键转 PNG/JPG/WebP/PDF</span>`;
     } else if (state.docKind === "inspector") {
-      hud.innerHTML = `<span>📦 文件大小 <strong>${formatBytes(state.fileInfo.sizeBytes)}</strong> · 修改于 ${escapeHtml(state.fileInfo.modifiedAt)}</span>`;
+      hud.innerHTML = state.inspectorType === "text"
+        ? `<span>文本 <strong>${formatNum(state.stats.lineCount)}</strong> 行 · <strong>${formatNum(state.stats.charCount)}</strong> 字符</span>`
+        : `<span>文件大小 <strong>${formatBytes(state.fileInfo.sizeBytes)}</strong> · 修改于 ${escapeHtml(state.fileInfo.modifiedAt)}</span>`;
     }
 
     if (state.drawerOpen) {
       renderDrawerContent();
+    }
+
+    refreshOpenControls();
+
+    // Render Same-Directory Sibling Quick-Switch Bar
+    const sibBar = el("ws-sibling-bar");
+    if (sibBar) {
+      const sibs = state.siblingFiles || [];
+      if (hasDoc && sibs.length > 1) {
+        const curP = state.fileInfo ? state.fileInfo.path : "";
+        sibBar.classList.remove("hidden");
+        sibBar.innerHTML =
+          `<span class="ws-sib-label">同目录 (${sibs.length})</span>` +
+          sibs
+            .map(
+              (sf) =>
+                `<button class="ws-sib-pill ${sf.path === curP ? "active" : ""}" data-sib-path="${escapeHtml(sf.path)}" aria-current="${sf.path === curP}" title="${escapeHtml(sf.name)}"><span aria-hidden="true">${KIND_BADGE[sf.docKind] || "📄"}</span><span class="ws-file-name">${escapeHtml(sf.name)}</span></button>`
+            )
+            .join("");
+        sibBar.querySelectorAll("[data-sib-path]").forEach((pill) => {
+          pill.onclick = () => {
+            if (pill.dataset.sibPath && (!state.fileInfo || pill.dataset.sibPath !== state.fileInfo.path)) {
+              loadFullDocumentFromServer(pill.dataset.sibPath);
+            }
+          };
+        });
+      } else {
+        sibBar.classList.add("hidden");
+      }
+    }
+  }
+
+  function refreshOpenControls() {
+    const drawerButtons = { radar: "ws-radar-btn", files: "ws-file-btn", outline: "ws-outline-btn", replace: "ws-ph-btn" };
+    for (const [tab, id] of Object.entries(drawerButtons)) {
+      const active = state.drawerOpen && state.drawerTab === tab;
+      el(id).classList.toggle("active", active);
+      el(id).setAttribute("aria-expanded", String(active));
+    }
+    const capsule = el("ws-capsule-btn");
+    capsule.classList.toggle("ws-btn-capsule-on", state.capsuleRunning);
+    capsule.setAttribute("aria-pressed", String(state.capsuleRunning));
+    capsule.title = state.capsuleRunning ? "关闭悬浮拖拽窗" : "开启悬浮窗，将会话文件拖到窗上即可预览";
+
+    const clip = state.clipboardFile;
+    const button = el("ws-clip-suggest-btn");
+    button.classList.toggle("hidden", !clip?.path || clip.path === state.fileInfo?.path);
+    if (clip?.path) {
+      el("ws-clip-name").textContent = clip.name;
+      button.setAttribute("aria-label", `打开刚复制的文件 ${clip.name}`);
+      button.title = `打开刚复制的文件\n${clip.path}`;
+      button.onclick = () => loadFullDocumentFromServer(clip.path);
     }
   }
 
@@ -1434,19 +1612,45 @@
     }
     el("ws-drawer").classList.toggle("hidden", !state.drawerOpen);
     if (state.drawerOpen) {
-      renderDrawerContent();
       if (state.drawerTab === "files" && state.connected && !state.browserListing) {
         browseDir(state.fileInfo ? state.fileInfo.parentDir : undefined);
+      } else if (state.drawerTab === "radar" && state.connected) {
+        loadConversationRadar();
       }
     }
     refreshChrome();
     setTimeout(applyZoom, 50);
   }
 
+  async function loadConversationRadar(forceToast = false) {
+    if (!state.connected || state.radarLoading) return;
+    state.radarLoading = true;
+    if (state.drawerOpen && state.drawerTab === "radar") {
+      renderDrawerContent();
+    }
+    try {
+      const res = await callTool("app_get_conversation_radar", { max_conversations: 14 });
+      state.conversationRadar = res.conversations || [];
+      if (forceToast) {
+        showToast(`已扫描汇总 ${state.conversationRadar.length} 个会话的文档清单`, "success");
+      }
+    } catch (err) {
+      showToast(`扫描会话文档失败：${err.message || err}`, "error");
+    } finally {
+      state.radarLoading = false;
+      if (state.drawerOpen && state.drawerTab === "radar") {
+        renderDrawerContent();
+      }
+    }
+  }
+
+  let directoryRequest = 0;
   async function browseDir(dirPath) {
     if (!state.connected) return;
+    const request = ++directoryRequest;
     try {
       const listing = await callTool("app_browse_files", dirPath ? { dir_path: dirPath } : {});
+      if (request !== directoryRequest) return;
       state.browserListing = listing;
       if (state.drawerOpen && state.drawerTab === "files") {
         renderDrawerContent();
@@ -1461,7 +1665,86 @@
     const titleEl = el("ws-drawer-title");
     document.querySelectorAll(".ws-tab-btn").forEach((b) => {
       b.classList.toggle("active", b.dataset.tab === state.drawerTab);
+      b.setAttribute("aria-pressed", String(b.dataset.tab === state.drawerTab));
     });
+
+    if (state.drawerTab === "radar") {
+      titleEl.textContent = "会话文件";
+      const curPath = state.fileInfo ? state.fileInfo.path : "";
+      const q = (state.radarFilter || "").trim().toLowerCase();
+      if (!el("ws-radar-search")) {
+        body.innerHTML = `
+          <div class="ws-drawer-search">
+            <input id="ws-radar-search" class="ws-input" aria-label="搜索会话文件" placeholder="搜索项目、会话或文件名" />
+            <button id="ws-radar-refresh" class="ws-btn" title="重新扫描近期会话" aria-label="重新扫描近期会话">🔄</button>
+          </div><div id="ws-radar-results"></div>`;
+        const search = el("ws-radar-search");
+        search.value = state.radarFilter;
+        search.oninput = () => {
+          state.radarFilter = search.value;
+          renderDrawerContent();
+        };
+        el("ws-radar-refresh").onclick = () => loadConversationRadar(true);
+      }
+      let html = "";
+      if (state.radarLoading && !state.conversationRadar) {
+        html += `<div style="padding:20px 8px;text-align:center;color:var(--ws-text-muted)">⏳ 正在自动扫描各历史会话中的文档...</div>`;
+      } else {
+        const convs = state.conversationRadar || [];
+        const filtered = convs
+          .map((c) => {
+            if (!q) return c;
+            const convMatch =
+              (c.projectBadge || "").toLowerCase().includes(q) ||
+              (c.title || "").toLowerCase().includes(q) ||
+              (c.latestPrompt || "").toLowerCase().includes(q);
+            if (convMatch) return c;
+            const matchedFiles = (c.files || []).filter((f) =>
+              f.name.toLowerCase().includes(q)
+            );
+            return matchedFiles.length ? { ...c, files: matchedFiles } : null;
+          })
+          .filter(Boolean);
+
+        if (!filtered.length) {
+          html += `<div style="padding:18px 8px;text-align:center;color:var(--ws-text-muted)">未找到匹配的会话文件</div>`;
+        } else {
+          html += filtered
+            .map(
+              (c) => `
+            <div class="ws-radar-card">
+              <div class="ws-radar-head">
+                <span class="ws-radar-proj" title="${escapeHtml(c.projectBadge || "会话")}">📂 ${escapeHtml(c.projectBadge || "会话")}</span>
+                <span class="ws-radar-time">${escapeHtml(c.updatedAt)}</span>
+              </div>
+              <div class="ws-radar-title" title="${escapeHtml(c.title)}">${escapeHtml(c.title || c.projectBadge || "会话")}</div>
+              ${c.latestPrompt && c.latestPrompt !== c.title ? `<div class="ws-radar-prompt" title="${escapeHtml(c.latestPrompt)}">${escapeHtml(c.latestPrompt)}</div>` : ""}
+              ${(c.files || [])
+                .map(
+                  (f) => `
+                <button class="ws-file-row ${f.path === curPath ? "current" : ""}" data-open-radar="${escapeHtml(f.path)}" title="${escapeHtml(f.path)}">
+                  <span class="ws-file-row-title">${KIND_BADGE[f.docKind] || "📄"} ${escapeHtml(f.name)}</span>
+                  <span class="ws-file-row-sub">${escapeHtml(f.modifiedAt)} · ${formatBytes(f.sizeBytes)}</span>
+                </button>`
+                )
+                .join("")}
+            </div>`
+            )
+            .join("");
+        }
+      }
+      el("ws-radar-results").innerHTML = html;
+      body.querySelectorAll("[data-open-radar]").forEach((row) => {
+        row.onclick = () => {
+          if (window.matchMedia("(max-width: 760px)").matches) {
+            state.drawerOpen = false;
+            el("ws-drawer").classList.add("hidden");
+          }
+          loadFullDocumentFromServer(row.dataset.openRadar);
+        };
+      });
+      return;
+    }
 
     if (state.drawerTab === "outline") {
       titleEl.textContent = "章节大纲与全文检索";
@@ -1470,11 +1753,17 @@
         return;
       }
       const q = (state.searchQuery || "").trim().toLowerCase();
-      let html = `
-        <div style="margin-bottom:8px">
-          <input id="ws-outline-search" class="ws-input" placeholder="🔍 搜索章节或正文/表格关键词..." value="${escapeHtml(state.searchQuery)}" />
-        </div>
-      `;
+      if (!el("ws-outline-search")) {
+        body.innerHTML = `<div class="ws-drawer-search"><input id="ws-outline-search" class="ws-input"
+          aria-label="搜索章节或正文" placeholder="搜索章节或正文、表格关键词" /></div><div id="ws-outline-results"></div>`;
+        const search = el("ws-outline-search");
+        search.value = state.searchQuery;
+        search.oninput = () => {
+          state.searchQuery = search.value;
+          renderDrawerContent();
+        };
+      }
+      let html = "";
       if (q) {
         const hits = Object.values(state.nodes || {})
           .filter((n) => n.text && n.text.toLowerCase().includes(q))
@@ -1505,19 +1794,7 @@
           )
           .join("");
       }
-      body.innerHTML = html;
-      const sInput = el("ws-outline-search");
-      if (sInput) {
-        sInput.oninput = (e) => {
-          state.searchQuery = e.target.value;
-          renderDrawerContent();
-          const inp = el("ws-outline-search");
-          if (inp) {
-            inp.focus();
-            inp.setSelectionRange(inp.value.length, inp.value.length);
-          }
-        };
-      }
+      el("ws-outline-results").innerHTML = html;
       bindWordJumpHandlers(body);
       return;
     }
@@ -1687,7 +1964,7 @@
       item.onclick = (e) => {
         if (e.target && e.target.dataset && e.target.dataset.editAnchor) return;
         scrollToAnchor(item.dataset.jumpAnchor, "ws-flash-locate", true);
-        if (window.innerWidth < 700) {
+        if (window.matchMedia("(max-width: 760px)").matches) {
           state.drawerOpen = false;
           el("ws-drawer").classList.add("hidden");
           refreshChrome();
@@ -1766,6 +2043,12 @@
     setTimeout(() => ta.focus(), 20);
   }
 
+  function closeEditor() {
+    el("ws-edit-backdrop").classList.add("hidden");
+    state.editingTarget = null;
+    if (pendingExternal) queueMicrotask(drainExternalOpen);
+  }
+
   function updateEditCounter() {
     const tgt = state.editingTarget;
     if (!tgt) return;
@@ -1787,29 +2070,32 @@
     if (!tgt || !state.fileInfo) return;
     const newText = el("ws-edit-textarea").value;
     if (newText === tgt.text) {
-      el("ws-edit-backdrop").classList.add("hidden");
+      closeEditor();
       return;
     }
 
     const saveBtn = el("ws-edit-save-btn");
+    if (saveBtn.disabled) return;
+    const current = documentStillCurrent();
+    setBusy(true);
     saveBtn.disabled = true;
     saveBtn.textContent = "正在无损写回...";
     try {
       if (tgt.mode === "word") {
-        const bundle = await callTool("app_update_node", {
+        await callTool("app_update_node", {
           file_path: state.fileInfo.path,
           node_id: tgt.nodeId,
           new_text: newText,
         });
-        el("ws-edit-backdrop").classList.add("hidden");
-        ingestMetadata(bundle);
+        if (!current()) return;
+        closeEditor();
         await loadFullDocumentFromServer(state.fileInfo.path, {
           preserveScroll: true,
           flashAnchorId: tgt.anchorId,
         });
         showToast(`已无损保存至 Word 原文档`, "success");
       } else if (tgt.mode === "excel") {
-        el("ws-edit-backdrop").classList.add("hidden");
+        closeEditor();
         await commitExcelCellUpdate(tgt.row, tgt.col, newText);
       } else if (tgt.mode === "ppt") {
         const curSlide = state.activeSlideIndex;
@@ -1819,28 +2105,33 @@
           new_text: newText,
           active_slide: curSlide,
         });
-        el("ws-edit-backdrop").classList.add("hidden");
+        if (!current()) return;
+        closeEditor();
         state.slideHdCache = {};
         ingestMetadata(bundle);
         renderPptWorkbench();
+        refreshChrome();
         showToast("已无损保存至 PPT 并刷新当前幻灯片高清预览", "success");
       }
     } catch (err) {
       showToast(`保存失败：${err.message || err}`, "error");
     } finally {
       saveBtn.disabled = false;
+      setBusy(false);
       saveBtn.textContent = "💾 保存并写回原文件 (Ctrl+Enter)";
     }
   }
 
   async function runWordBatchReplace(replacements) {
     if (!state.fileInfo) return;
+    const current = documentStillCurrent();
     setBusy(true);
     try {
       const bundle = await callTool("app_batch_replace", {
         file_path: state.fileInfo.path,
         replacements,
       });
+      if (!current()) return;
       const editRes = bundle.editResult || {};
       ingestMetadata(bundle);
       if (editRes.changed) {
@@ -1858,18 +2149,16 @@
 
   async function handleUndo() {
     if (!state.fileInfo || !state.undo || !state.undo.canUndo) return;
+    const current = documentStillCurrent();
     setBusy(true);
     try {
-      const prevSlide = state.activeSlideIndex;
       const bundle = await callTool("app_undo_edit", {
         file_path: state.fileInfo.path,
       });
+      if (!current()) return;
       const restored =
         (bundle.undoResult && bundle.undoResult.restoredSummary) || "上次修改";
       await loadFullDocumentFromServer(state.fileInfo.path, { preserveScroll: true });
-      if (state.docKind === "ppt" && prevSlide > 0) {
-        await selectPptSlide(prevSlide);
-      }
       showToast(`已撤销：${restored}`, "success");
     } catch (err) {
       showToast(`撤销失败：${err.message}`, "error");
@@ -1882,9 +2171,8 @@
   async function handleExportPdf() {
     if (!state.fileInfo) return;
     const btn = el("ws-export-pdf-btn");
-    const origLabel = btn.innerHTML;
     btn.disabled = true;
-    btn.textContent = "⏳ 正在导出...";
+    btn.setAttribute("aria-busy", "true");
     setBusy(true);
     try {
       const res = await callTool("app_export_pdf", {
@@ -1901,7 +2189,7 @@
       showToast(`${err.message || err}`, "error");
     } finally {
       btn.disabled = false;
-      btn.innerHTML = origLabel;
+      btn.removeAttribute("aria-busy");
       setBusy(false);
     }
   }
@@ -1998,7 +2286,7 @@
       const prompt =
         `请帮我优化当前文档（\`${state.fileInfo.path}\`）中 **${tgt.label}** 的以下内容，并使用 \`edit_docx_text\` 无损写回：\n\n` +
         `> ${el("ws-edit-textarea").value}`;
-      el("ws-edit-backdrop").classList.add("hidden");
+      closeEditor();
       await app.sendMessage({ role: "user", content: [{ type: "text", text: prompt }] });
       showToast("已发送至对话区交由智能体处理", "success");
     } catch (err) {
@@ -2006,9 +2294,56 @@
     }
   }
 
+  async function handlePasteFromOsClipboard() {
+    if (!state.connected) return;
+    setBusy(true);
+    try {
+      const res = await callTool("app_open_clipboard", {});
+      if (res && res.resolved && res.filePath) {
+        await loadFullDocumentFromServer(res.filePath);
+      } else {
+        showToast((res && res.error) || "剪贴板中未检测到可打开的文件链接或名称", "info");
+      }
+    } catch (err) {
+      showToast(`读取剪贴板失败：${err.message || err}`, "error");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleToggleDropCapsule() {
+    const button = el("ws-capsule-btn");
+    if (!state.connected || button.disabled) return;
+    button.disabled = true;
+    try {
+      const nextEnable = !state.capsuleRunning;
+      const res = await callTool("app_toggle_drop_capsule", { enable: nextEnable });
+      state.capsuleRunning = !!(res && res.running);
+      refreshOpenControls();
+      if (res.error) throw new Error(res.error);
+      if (state.capsuleRunning) {
+        showToast(
+          "悬浮窗已开启。拖入会话中的文件链接即可预览，按住窗体可移动位置。",
+          "success"
+        );
+      } else {
+        showToast("已关闭桌面悬浮拖拽胶囊", "info");
+      }
+    } catch (err) {
+      showToast(`切换悬浮拖拽胶囊失败：${err.message || err}`, "error");
+    } finally {
+      button.disabled = false;
+    }
+  }
+
   // ---------------- Event Wiring ----------------
   function bindEvents() {
+    window.addEventListener("mouseup", () => { state.isDraggingCells = false; });
+    window.addEventListener("blur", () => { state.isDraggingCells = false; });
     el("ws-native-open-btn").onclick = handlePickNativeExplorerFile;
+    el("ws-radar-btn").onclick = () => openDrawer("radar");
+    el("ws-capsule-btn").onclick = handleToggleDropCapsule;
+    el("ws-paste-open-btn").onclick = handlePasteFromOsClipboard;
     el("ws-file-btn").onclick = () => openDrawer("files");
     el("ws-reveal-btn").onclick = handleRevealInExplorer;
     el("ws-upgrade-btn").onclick = handleUpgradeLegacyOffice;
@@ -2020,13 +2355,24 @@
       refreshChrome();
       setTimeout(applyZoom, 50);
     };
+    el("ws-drawer-dismiss").onclick = () => el("ws-drawer-close").click();
+    window.addEventListener("keydown", (event) => {
+      if (event.key === "Escape" && state.drawerOpen &&
+          el("ws-edit-backdrop").classList.contains("hidden") &&
+          el("ws-stats-backdrop").classList.contains("hidden") && !event.isComposing) {
+        const opener = document.querySelector('.ws-topbar [aria-expanded="true"]');
+        el("ws-drawer-close").click();
+        opener?.focus();
+      }
+    });
 
     document.querySelectorAll(".ws-tab-btn").forEach((btn) => {
       btn.onclick = () => {
         state.drawerTab = btn.dataset.tab;
-        renderDrawerContent();
         if (state.drawerTab === "files" && state.connected && !state.browserListing) {
           browseDir(state.fileInfo ? state.fileInfo.parentDir : undefined);
+        } else if (state.drawerTab === "radar" && state.connected) {
+          loadConversationRadar();
         }
         refreshChrome();
       };
@@ -2035,7 +2381,6 @@
     el("ws-reload-btn").onclick = () => {
       if (state.fileInfo && state.fileInfo.path) {
         loadFullDocumentFromServer(state.fileInfo.path, { preserveScroll: true });
-        showToast("已从磁盘重新读取最新文件", "info");
       }
     };
 
@@ -2097,7 +2442,7 @@
 
     // Word double-click quick edit
     el("ws-canvas-host").addEventListener("dblclick", (e) => {
-      if (state.docKind !== "word" || !state.quickEditEnabled) return;
+      if (state.docKind !== "word" || !state.canEdit || !state.quickEditEnabled) return;
       const p = e.target.closest && e.target.closest("p[data-ws-anchor]");
       const td = e.target.closest && e.target.closest("td[data-ws-anchor], th[data-ws-anchor]");
       const target = p || td;
@@ -2129,12 +2474,12 @@
         e.preventDefault();
         saveGenericEdit();
       } else if (e.key === "Escape") {
-        el("ws-edit-backdrop").classList.add("hidden");
+        closeEditor();
       }
     });
     el("ws-edit-save-btn").onclick = saveGenericEdit;
-    el("ws-edit-cancel-btn").onclick = () => el("ws-edit-backdrop").classList.add("hidden");
-    el("ws-edit-close-btn").onclick = () => el("ws-edit-backdrop").classList.add("hidden");
+    el("ws-edit-cancel-btn").onclick = () => closeEditor();
+    el("ws-edit-close-btn").onclick = () => closeEditor();
     el("ws-edit-ask-ai-btn").onclick = askAiToPolishCurrentTarget;
 
     el("ws-stats-close-btn").onclick = () => el("ws-stats-backdrop").classList.add("hidden");
@@ -2150,6 +2495,261 @@
       });
       ro.observe(el("ws-viewport"));
     }
+
+    // ---------------- Universal Drag-and-Drop (Chat Canvas Links / File Tree / OS Explorer) ----------------
+    const dropShield = el("ws-drop-shield");
+    let dragHideTimer = null;
+
+    function logUiEvent(event, detail) {
+      if (!state.connected) return;
+      app.callServerTool({ name: "app_log_ui_event", arguments: { event, detail: String(detail || "") } }).catch(() => {});
+    }
+
+    function showDragShield() {
+      if (dropShield) dropShield.classList.remove("hidden");
+      clearTimeout(dragHideTimer);
+      dragHideTimer = setTimeout(clearDragOverlay, 320);
+    }
+
+    function clearDragOverlay() {
+      clearTimeout(dragHideTimer);
+      if (dropShield) dropShield.classList.add("hidden");
+    }
+
+    function negotiateDropEffect(dt) {
+      if (!dt) return;
+      try {
+        const al = String(dt.effectAllowed || "all").toLowerCase();
+        if (al === "all" || al === "uninitialized" || al.includes("copy")) {
+          dt.dropEffect = "copy";
+        } else if (al.includes("link")) {
+          dt.dropEffect = "link";
+        } else if (al.includes("move")) {
+          dt.dropEffect = "move";
+        }
+      } catch (_) {}
+    }
+
+    function arrayBufferToBase64(buffer) {
+      const bytes = new Uint8Array(buffer);
+      let binary = "";
+      const step = 0x8000;
+      for (let i = 0; i < bytes.length; i += step) {
+        binary += String.fromCharCode.apply(null, bytes.subarray(i, i + step));
+      }
+      return btoa(binary);
+    }
+
+    async function handleIncomingTransfer(dt, sourceLabel = "drop") {
+      if (!dt) return;
+      const mimeData = {};
+      const typesArr = dt.types ? Array.from(dt.types) : [];
+      for (const t of typesArr) {
+        try {
+          const val = dt.getData(t);
+          if (val) mimeData[t] = val;
+        } catch (_) {}
+      }
+      const file = dt.files && dt.files[0];
+      logUiEvent(
+        sourceLabel,
+        JSON.stringify({
+          types: typesArr,
+          hasFile: !!file,
+          fileName: file ? file.name : "",
+          keys: Object.keys(mimeData),
+          sample: (mimeData["text/uri-list"] || mimeData["text/plain"] || "").slice(0, 140),
+        })
+      );
+      const hasAnyPayload = Object.keys(mimeData).length > 0 || !!file;
+      if (!hasAnyPayload) return;
+
+      if (!state.connected) {
+        if (file && file.name.toLowerCase().endsWith(".docx")) {
+          const request = ++documentRequest;
+          try {
+            const stage = await createWordStage(file);
+            if (request !== documentRequest) return;
+            resetDocumentView("word");
+            displayedRequest = request;
+            Object.assign(state, { localBlobOnly: true, hasDocument: true, docKind: "word",
+              fileInfo: { name: file.name, path: file.name } });
+            displayWordStage(stage);
+            refreshChrome();
+          } catch (err) {
+            if (request === documentRequest) showToast(`打开失败：${err.message || err}`, "error");
+          }
+        }
+        return;
+      }
+
+      setBusy(true);
+      try {
+        // 1. Try resolving exact local file path from Chat Canvas file:// link, HTML anchor, path text, or filename
+        const res = await callTool("app_resolve_drop", {
+          mimeData,
+          fileName: file ? file.name : "",
+          filePath: file && file.path ? file.path : "",
+          fileSize: file ? file.size : 0,
+        });
+
+        if (res && res.resolved && res.filePath) {
+          await loadFullDocumentFromServer(res.filePath);
+          return;
+        }
+
+        // 2. Fallback: External OS Explorer file whose path is masked by sandbox -> upload chunks to server cache
+        if (file) {
+          const chunkSize = 800 * 1024;
+          const totalChunks = Math.max(1, Math.ceil(file.size / chunkSize));
+          const uploadId = Array.from(crypto.getRandomValues(new Uint32Array(4)),
+            (value) => value.toString(16).padStart(8, "0")).join("");
+          let stagedPath = "";
+          for (let idx = 0; idx < totalChunks; idx++) {
+            const slice = await file.slice(idx * chunkSize, (idx + 1) * chunkSize).arrayBuffer();
+            const b64 = arrayBufferToBase64(slice);
+            const stRes = await callTool("app_upload_dropped_chunk", {
+              upload_id: uploadId,
+              file_name: file.name,
+              chunk_index: idx,
+              total_chunks: totalChunks,
+              chunk_base64: b64,
+            });
+            if (stRes && stRes.done && stRes.filePath) {
+              stagedPath = stRes.filePath;
+            }
+          }
+          if (stagedPath) {
+            await loadFullDocumentFromServer(stagedPath);
+            return;
+          }
+        }
+
+        showToast("未能从拖入内容中识别出本地文件路径", "error");
+      } catch (err) {
+        showToast(`打开文件失败：${err.message || err}`, "error");
+      } finally {
+        setBusy(false);
+      }
+    }
+
+    function onAnyDragEnterOver(e) {
+      if (state.isDraggingCells) return;
+      e.preventDefault();
+      negotiateDropEffect(e.dataTransfer);
+      showDragShield();
+    }
+
+    function onAnyDrop(e) {
+      if (state.isDraggingCells) return;
+      e.preventDefault();
+      e.stopPropagation();
+      clearDragOverlay();
+      handleIncomingTransfer(e.dataTransfer, "drop");
+    }
+
+    window.addEventListener("dragenter", (e) => {
+      if (state.isDraggingCells) return;
+      logUiEvent("dragenter", e.dataTransfer ? `${Array.from(e.dataTransfer.types || []).join(",")} effect=${e.dataTransfer.effectAllowed}` : "no-dt");
+      onAnyDragEnterOver(e);
+    }, true);
+    window.addEventListener("dragover", onAnyDragEnterOver, true);
+    window.addEventListener("drop", onAnyDrop, true);
+    if (dropShield) {
+      dropShield.addEventListener("dragenter", onAnyDragEnterOver);
+      dropShield.addEventListener("dragover", onAnyDragEnterOver);
+      dropShield.addEventListener("drop", onAnyDrop);
+    }
+
+    window.addEventListener(
+      "dragleave",
+      (e) => {
+        if (
+          e.clientX <= 0 ||
+          e.clientY <= 0 ||
+          e.clientX >= window.innerWidth ||
+          e.clientY >= window.innerHeight
+        ) {
+          clearDragOverlay();
+        }
+      },
+      true
+    );
+
+    // Also support Ctrl+V pasting a copied file link / path / file directly into the studio!
+    window.addEventListener("paste", async (e) => {
+      const tag = document.activeElement && document.activeElement.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA") return;
+      if (!el("ws-edit-backdrop").classList.contains("hidden")) return;
+      if (e.clipboardData) {
+        const text = e.clipboardData.getData("text/plain") || "";
+        const html = e.clipboardData.getData("text/html") || "";
+        const hasFile = e.clipboardData.files && e.clipboardData.files.length > 0;
+        if (hasFile || text.includes("file://") || html.includes("file://") || /^[A-Za-z]:[\\/]/.test(text.trim()) || /\.[a-z0-9]{2,8}$/i.test(text.trim())) {
+          e.preventDefault();
+          await handleIncomingTransfer(e.clipboardData, "paste");
+        } else {
+          await handlePasteFromOsClipboard();
+        }
+      }
+    });
+  }
+
+  function queueExternalOpen(seq, path, focusQuery = "") {
+    if (seq <= state.lastExternalSeq) {
+      if (seq === pendingExternal?.seq && focusQuery) pendingExternal.focusQuery = focusQuery;
+      else if (seq === state.lastExternalSeq && focusQuery) {
+        documentQueue.then(() => {
+          if (seq === state.lastExternalSeq && state.fileInfo?.path === path && state.docKind === "word") {
+            locateByQuery(focusQuery);
+          }
+        });
+      }
+      return;
+    }
+    state.lastExternalSeq = seq;
+    pendingExternal = path ? { seq, path, focusQuery } : null;
+    drainExternalOpen();
+  }
+
+  function drainExternalOpen() {
+    if (!pendingExternal || state.busy || !el("ws-edit-backdrop").classList.contains("hidden")) return;
+    const { path, focusQuery } = pendingExternal;
+    pendingExternal = null;
+    loadFullDocumentFromServer(path, { focusQuery });
+  }
+
+  function startExternalSyncPoller() {
+    async function tick() {
+      if (state.connected && document.visibilityState !== "hidden") {
+        try {
+          const info = await callTool("app_check_external_open", {});
+          if (info) {
+            let needChrome = false;
+            if (info.capsule && typeof info.capsule.running === "boolean" && info.capsule.running !== state.capsuleRunning) {
+              state.capsuleRunning = info.capsule.running;
+              needChrome = true;
+            }
+            const prevClipPath = state.clipboardFile ? state.clipboardFile.path : "";
+            const nextClip = info.clipboardFile || null;
+            const nextClipPath = nextClip ? nextClip.path : "";
+            if (prevClipPath !== nextClipPath) {
+              state.clipboardFile = nextClip;
+              needChrome = true;
+            }
+            if (needChrome) refreshOpenControls();
+
+            if (Number.isSafeInteger(info.externalSeq)) {
+              const restore = state.lastExternalSeq < 0 && !documentRequest;
+              queueExternalOpen(info.externalSeq, info.externalOpenFile || (restore ? info.activeFile : null));
+            }
+          }
+        } catch (_) {}
+      }
+      drainExternalOpen();
+      setTimeout(tick, state.capsuleRunning ? 850 : 1600);
+    }
+    setTimeout(tick, 1000);
   }
 
   async function boot() {
@@ -2163,6 +2763,7 @@
       state.hostCaps = app.getHostCapabilities() || {};
       applyHostCtx(app.getHostContext());
       refreshChrome();
+      startExternalSyncPoller();
     } catch (err) {
       showToast(`连接宿主通信桥失败：${err.message || err}`, "error");
     }
